@@ -5,7 +5,7 @@
   "torch": "2.11.0+cu128",
   "cuda_runtime": "12.8",
   "triton": "3.6.0",
-  "git_commit": "2dfe969210abce9d57529dbf2f9cc4fb783d94ac",
+  "git_commit": "b973b6cf17575c3bfde44be6f33373a213f5d4d2",
   "git_dirty": false,
   "gpu": "NVIDIA H200",
   "gpu_memory_gib": 139.8,
@@ -34,6 +34,7 @@
     "estimator": "pooled",
     "additivity_plans": 24,
     "seed": 0,
-    "tag": ""
+    "tag": "",
+    "fresh": false
   }
 }

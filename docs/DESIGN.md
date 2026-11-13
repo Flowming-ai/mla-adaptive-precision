@@ -411,13 +411,16 @@ therefore formed per group of entries (one path, one width, all layers):
 The additive model "loss of a plan = sum of its items" is checked on mixed
 plans and on held-out windows (`check_additivity`), with the sum of the pooled
 estimates and, for comparison, the sum of the raw entries. For
-DeepSeek-V2-Lite and the eleven plans the allocators chose at compression
-ratios from 1.4 to 7.6, the pooled prediction misses the loss measured on
-held-out windows by 0.0005 nats on average; the raw sum misses it by 0.0039 and
-is negative for six of the plans, the selection effect in its plainest form.
-For 24 random plans, in which a quarter of the layers store 2-bit RoPE keys,
-the pooled estimates predict a fifth too much (median measured / predicted
-0.80: they are fixed to the level, i.e. to all layers at once), the raw sums an
+DeepSeek-V2-Lite and the ten plans the allocators chose at compression ratios
+from 1.3 to 7.0, the pooled prediction misses the loss measured on held-out
+windows by 0.0002 nats on average and by 0.0006 at most (the sum of the raw
+entries by 0.0003 and 0.0007, with a negative prediction for three plans). At
+the end of the ladder, with both paths at 2 bits in all layers, the loss is
+0.136 where the estimates add up to 0.111 and the raw entries to 0.083: there
+the two paths interact, and the additive model is too optimistic. For 24
+random plans, in which a quarter of the layers store 2-bit RoPE keys, the
+pooled estimates predict a fifth too much (median measured / predicted 0.81:
+they are fixed to the level, i.e. to all layers at once), the raw sums an
 eighth too little (1.14).
 
 How the estimates are formed was decided on the same held-out windows, not on
