@@ -228,8 +228,11 @@ FORMAT_ROWS = [  # (candidate without the bit width, label)
 ]
 
 
-def fig_codec_study(model: str) -> bool:
-    """(a) loss of each storage format of the content latent; (b) what three of them do to a layer."""
+def fig_codec_study(model: str, column: bool = False) -> bool:
+    """(a) loss of each storage format of the content latent; (b) what three of them do to a layer.
+
+    ``column`` draws panel (a) alone at the width of one text column (the version in the report).
+    """
     f = RESULTS / f"codec_study_{model}.csv"
     if not f.exists():
         return False
@@ -241,8 +244,8 @@ def fig_codec_study(model: str) -> bool:
     token = f".g{max(widths)}"
     names = lambda cand, bits: cand.format(b=bits).replace(".g512", token)
     shift_file = RESULTS / f"attention_shift_{model}.csv"
-    panels = 2 if shift_file.exists() else 1
-    fig, axes = plt.subplots(1, panels, figsize=(WIDE if panels == 2 else COL, 1.9),
+    panels = 2 if shift_file.exists() and not column else 1
+    fig, axes = plt.subplots(1, panels, figsize=(WIDE if panels == 2 else COL, 1.9 if panels == 2 else 1.55),
                              gridspec_kw={"width_ratios": [1.5, 1.0][:panels], "wspace": 0.55})
     axes = [axes] if panels == 1 else list(axes)
 
@@ -267,7 +270,10 @@ def fig_codec_study(model: str) -> bool:
     ax.set_xlabel("loss increase over the exact cache (nats)")
     ax.grid(axis="x")
     ax.legend(loc="lower right", handletextpad=0.2, borderaxespad=0.1)
-    panel(ax, "a", "Content latent, one format in all layers")
+    if column:
+        ax.set_title("Content latent, one format in all layers")
+    else:
+        panel(ax, "a", "Content latent, one format in all layers")
 
     # (b) the most affected layer at 2 bits: change of the layer output and of the attention mass
     if panels == 2:
@@ -294,7 +300,7 @@ def fig_codec_study(model: str) -> bool:
         ax.set_xlim(min(shown) / 10, max(shown) * 60)
         ax.set_xlabel("change of the layer output (relative, squared)")
         panel(ax, "b", f"Layer {int(worst)} at 2 bits")
-    save(fig, f"codec_study_{model}")
+    save(fig, f"codec_study_{model}" + ("_col" if column else ""))
     return True
 
 
@@ -576,6 +582,7 @@ def all_figures() -> dict:
         figures[f"conversion_cost_{gpu}"] = lambda gpu=gpu: fig_conversion_cost(gpu)
     for (model,) in _tags(r"codec_study_((?:(?!_latents).)+)\.csv"):
         figures[f"codec_study_{model}"] = lambda m=model: fig_codec_study(m)
+        figures[f"codec_study_{model}_col"] = lambda m=model: fig_codec_study(m, column=True)
     for model, group in _tags(r"static_quality_(.+)_g(\d+)\.csv"):
         figures[f"static_quality_{model}_g{group}"] = lambda m=model, g=int(group): fig_static_quality(m, g)
     for model, trace in _tags(r"serving_(.+)_(dips|walk|tight|constant)\.csv"):
