@@ -37,9 +37,11 @@ Example::
 from __future__ import annotations
 
 import argparse
+import csv
 import math
 import time
 import traceback
+from pathlib import Path
 
 import torch
 
@@ -162,6 +164,9 @@ def main() -> None:
     ap.add_argument("--admission", default="prompt", choices=["prompt", "reserve"])
     ap.add_argument("--raise-patience", type=int, default=64)
     ap.add_argument("--tag", default="")
+    ap.add_argument("--service-from", default=None,
+                    help="results CSV of another serving experiment whose measured service time is "
+                         "re-used, so that both experiments see the same arrivals and budget period")
     ap.add_argument("--fresh", action="store_true", help="ignore the runs of an interrupted experiment")
     args = ap.parse_args()
 
@@ -210,17 +215,25 @@ def main() -> None:
     # requests takes on the exact cache without any memory pressure.  That
     # service time fixes the time scale of the workload: the arrival rate is a
     # fraction (--load) of the resulting capacity and the budget trace changes
-    # every few service times.  The first probe only warms up the libraries.
+    # every few service times.  The first probe only warms up the libraries;
+    # the median of the next three is used.
     warm_kernels(cfg, page_size=args.page_size, split_pages=args.split_pages,
                  content_group=geometry.content_group, verbose=True)
     probe_requests = make_requests(stream, [0.0] * args.max_batch, args.prompt_lengths,
                                    args.output_length, seed=10_007, bos_token_id=cfg.bos_token_id)
-    for _ in range(2):
+    probes = []
+    for _ in range(4):
         result, cache, _ = serve("bf16", probe_requests, BudgetTrace.constant(high))
-        measured = summarize(result)["makespan_s"]
+        probes.append(summarize(result)["makespan_s"])
         del cache
+    measured = sorted(probes[1:])[1]  # median of three, after one discarded warm-up run
     if state["service"] is None:
         state["service"] = measured
+        if args.service_from and Path(args.service_from).exists():
+            with open(args.service_from, newline="") as f:
+                state["service"] = float(next(csv.DictReader(f))["service_s"])
+            print(f"service time {state['service']:.3f} s taken from {args.service_from} "
+                  f"(measured here: {measured:.3f} s)", flush=True)
     service = state["service"]  # of the first start if the experiment was resumed
     rate = args.rate if args.rate > 0 else args.load * args.max_batch / service
     period = args.period * service
@@ -277,8 +290,17 @@ def main() -> None:
             step = max(1, len(result.timeline) // 400)
             state["rows"][key] = row
             state["timeline"][key] = [{"policy": policy, "seed": seed, **t} for t in result.timeline[::step]]
-            state["tokens"][key] = {"nll": nll, "gaps": gaps.float(),
-                                    "ttft": torch.tensor([r.ttft for r in result.records])}
+            done = [r for r in result.records if r.finished_at is not None]
+            state["tokens"][key] = {
+                "nll": nll, "gaps": gaps.float(),
+                # one entry per finished request, in the order of the records
+                "rid": torch.tensor([r.rid for r in done]),
+                "arrival": torch.tensor([r.arrival for r in done], dtype=torch.float64),
+                "ttft": torch.tensor([r.ttft for r in done]),
+                "e2e": torch.tensor([r.finished_at - r.arrival for r in done]),
+                "prompt_tokens": torch.tensor([r.prompt_tokens for r in done]),
+                "preemptions": torch.tensor([r.preemptions for r in done]),
+            }
             print(f"seed {seed} {policy:22s} p50 {1e3 * summary['tbt_p50']:7.1f} ms  "
                   f"p95 {1e3 * summary['tbt_p95']:8.1f} ms  ttft95 {summary['ttft_p95']:6.2f} s  "
                   f"ppl {summary['ppl']:8.3f}  preempt {summary['preemptions']:3d}  "

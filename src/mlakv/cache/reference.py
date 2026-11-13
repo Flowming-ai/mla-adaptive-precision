@@ -231,13 +231,21 @@ class ReferenceCache:
         have at most ``to_bits`` bits are skipped, the tail page is refused, and
         the number of bytes freed is returned.
         """
+        return self.demote_layers([layer], path, pages, to_bits)
+
+    def demote_layers(
+        self, layers: Sequence[int], path: str, pages: Sequence[tuple[int, int]], to_bits: int
+    ) -> int:
+        """:meth:`demote` for the same pages in several layers (see the arena cache)."""
         before = self.bytes_used()
         codec = self.nested_codec(path, to_bits)
         for seq_id, page in pages:
             if page >= self.num_pages(seq_id) - 1:
                 raise ValueError(f"page {page} of sequence {seq_id} is the tail page")
-            if self._seqs[seq_id].layers[layer].codecs[path][page].bits > to_bits:
-                self.set_page_codec(seq_id, layer, path, [page], codec)
+        for layer in layers:
+            for seq_id, page in pages:
+                if self._seqs[seq_id].layers[layer].codecs[path][page].bits > to_bits:
+                    self.set_page_codec(seq_id, layer, path, [page], codec)
         return before - self.bytes_used()
 
     def bytes_needed(self, seq_ids: Sequence[int], new_tokens: int = 1) -> int:

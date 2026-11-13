@@ -543,10 +543,24 @@ class ArenaCache:
         page receives when it is quantised for the first time (2 bytes per
         token and scale group).
         """
+        return self.demote_layers([layer], path, pages, to_bits)
+
+    def demote_layers(
+        self, layers: Sequence[int], path: str | int, pages: Sequence[tuple[int, int]], to_bits: int
+    ) -> int:
+        """:meth:`demote` for the same pages in several layers at once.
+
+        The conversion kernels address pages by their offset in the arena, so
+        the pages of all layers go into one work list: one kernel launch and one
+        pass of bookkeeping per source precision, instead of one per layer.
+        This is what keeps the ageing of a page cheap - a page that leaves the
+        protected window is lowered in every layer of the model at the same
+        moment (27 layers and two paths for DeepSeek-V2-Lite).
+        """
         p = PATH_INDEX.get(path, path)
         if to_bits not in (8, 4, 2):
             raise ValueError("target precision must be 8, 4 or 2 bits")
-        if not len(pages):
+        if not len(pages) or not len(layers):
             return 0
         pairs = np.asarray(pages, dtype=np.int64).reshape(-1, 2)
         slot_of = self._slot_of
@@ -559,7 +573,12 @@ class ArenaCache:
         if (page >= last).any():
             bad = int(np.flatnonzero(page >= last)[0])
             raise ValueError(f"page {int(page[bad])} of sequence {int(pairs[bad, 0])} is the tail page")
-        current = self.bits[layer, p, index, page]
+        # Every (layer, page) combination, as three parallel index vectors.
+        layer_ids = np.asarray(list(layers), dtype=np.int64)
+        lay = np.repeat(layer_ids, len(pairs))
+        index = np.tile(index, len(layer_ids))
+        page = np.tile(page, len(layer_ids))
+        current = self.bits[lay, p, index, page]
         todo = current > to_bits
         if not todo.any():
             return 0
@@ -569,11 +588,15 @@ class ArenaCache:
         self._flush_tables()
         before = self.alloc.used_bytes
         dst_bytes = self.page_bytes(p, to_bits)
+
+        def dev(a: np.ndarray) -> torch.Tensor:
+            return torch.from_numpy(np.ascontiguousarray(a)).to(self.device)
+
         for from_bits in np.unique(current[todo]).tolist():
             sel = todo & (current == from_bits)
-            idx, pg = index[sel], page[sel]
+            la, idx, pg = lay[sel], index[sel], page[sel]
             n = int(sel.sum())
-            blocks = self.off[layer, p, idx, pg]
+            blocks = self.off[la, p, idx, pg]
             rows = np.zeros((n, 2), dtype=np.int32)
             rows[:, 0] = blocks
             if from_bits == 16:
@@ -585,9 +608,8 @@ class ArenaCache:
                     self.alloc.alloc_many(self.scale_page_bytes(p), n, enforce_budget=False), dtype=np.int32
                 )
                 rows[:, 1] = scale_blocks
-                self.soff[layer, p, idx, pg] = scale_blocks
-                dev = lambda a: torch.from_numpy(np.ascontiguousarray(a)).to(self.device)
-                self.tab[layer, p, 1, dev(idx), dev(pg)] = dev(scale_blocks)
+                self.soff[la, p, idx, pg] = scale_blocks
+                self.tab[dev(la), p, 1, dev(idx), dev(pg)] = dev(scale_blocks)
             worklist = torch.from_numpy(rows).to(self.device)
             if self.profile:
                 torch.cuda.synchronize()
@@ -609,7 +631,7 @@ class ArenaCache:
             shrink = self.alloc.shrink
             for block in blocks.tolist():  # return the tail of every block
                 shrink(block, dst_bytes)
-            self.bits[layer, p, idx, pg] = to_bits
+            self.bits[la, p, idx, pg] = to_bits
             self.stats.pages += n
             self.stats.bytes_read += n * self.page_bytes(p, from_bits)
             self.stats.bytes_written += n * dst_bytes
