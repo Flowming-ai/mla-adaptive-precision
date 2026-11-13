@@ -12,7 +12,7 @@ do, taken from the full texts (line references are kept in the project notes).
 | Work | Cache | Precision decided | Budget | Changes stored tokens later? | Layer-wise | Two MLA paths | Native low-bit read kernel |
 |---|---|---|---|---|---|---|---|
 | **SnapMLA** (Zhang et al., arXiv:2602.10718; code: `meituan-longcat/SGLang-FluentLLM`) | MLA | fixed: FP8 content, bfloat16 RoPE | static | no | no | fixed split | yes, Hopper only |
-| **QuantMLA** (Su et al., arXiv:2609.36760; code not released) | MLA | fixed: 4-bit or 2-bit content, 4-bit RoPE; learned offline transforms; 4 sink + 128 recent tokens exact | static | no ("without additional quantization") | no | fixed split | yes, on FlashMLA (Hopper) |
+| **QuantMLA** (Su et al., arXiv:2609.36760; code not released) | MLA | fixed: 4-bit or 2-bit content, 4-bit RoPE; per-token affine codes with 8 scales per latent; learned rotation + scaling fused into the weights; 4 sink + 128 recent tokens exact. Baselines in the paper: round-to-nearest, channel scaling (SmoothQuant), fixed Hadamard rotation (QuaRot) | static | no ("without additional quantization") | no | fixed split | yes, on FlashMLA (Hopper) |
 | **FlashMLA** (DeepSeek; github.com/deepseek-ai/FlashMLA) | MLA | bfloat16 (FP8 content layout for V3.2) | - | no | no | - | bfloat16 kernel, Hopper/Blackwell data-centre |
 | **KIVI** (Liu et al., ICML 2024) | standard | fixed 2 or 4 bit, recent window exact | static | once, when a token leaves the window | no | - | yes (A100) |
 | **KVTuner** (Li et al., ICML 2025) | standard | per-layer key/value bit pairs by offline search | static | no | yes | - | reuses KIVI's kernel |
@@ -22,7 +22,7 @@ do, taken from the full texts (line references are kept in the project notes).
 | **CacheGen** (Liu et al., SIGCOMM 2024) | standard | per chunk compression level by network bandwidth | bandwidth, not memory | no | 3 layer groups | - | no (decoded to full tensors) |
 | **Elastic KV Cache** (Sivashanmugam, arXiv:2608.23658) | standard | no quantisation; resizes the KV pool at run time | dynamic pool size | - | - | - | - |
 | **Matryoshka Quantization** (Nair et al., arXiv:2502.06786) | *weights* | nested int8/4/2 weights, trained | static per deployment | - | mix-and-match | - | - |
-| **This project** | MLA | online, per layer and per path, along a calibrated nested ladder | **changes during serving** | **yes, in place, by truncating nested codes** | yes | **separately budgeted** | yes, Triton, any CUDA GPU |
+| **This project** | MLA | online, per layer and per path, along a calibrated nested ladder; nested codes with one scale per token in a rotated basis | **changes during serving** | **yes, in place, by truncating nested codes** | yes | **separately budgeted** | yes, Triton, any CUDA GPU |
 
 ## 2. What is new here, item by item
 
@@ -42,6 +42,24 @@ do, taken from the full texts (line references are kept in the project notes).
    nested integers for *weights* and names "elastic bit-widths on the fly" as
    future work; ARKV changes token states at run time but between bfloat16,
    FP8 and eviction on a standard cache without a native kernel.
+
+   *What the nested format needs to work on a real model.* Rotating the latent
+   before quantising it is not ours: QuantMLA learns a rotation and a scaling
+   of the content latent and evaluates a fixed Hadamard rotation (its QuaRot
+   adaptation) as a baseline, with a quantiser that keeps eight scales and
+   zero points per latent. What we add is the observation that the rotation is
+   what a *nested* code with a *single* scale per token needs, and why. On
+   DeepSeek-V2-Lite such a code loses 0.34 nats at 4 bits in the reference
+   basis and 0.0007 after a Hadamard rotation; at 2 bits it then loses less
+   than QuantMLA's quantiser does in the reference basis (0.010 against 0.015
+   nats, with 10% fewer bytes). The single scale is what the fast read kernel
+   requires. A layer-by-layer analysis (`experiments/attention_shift.py`)
+   shows that the damage in the reference basis does not come from the size of
+   the error or from noisier attention scores but from the value path, and
+   that a code with a zero level fails in the harmless direction. We also
+   rotate after the gain of the RMSNorm instead of before it: this costs one
+   small matrix product per cached token and gives a lower loss than the
+   offline-fusible form (study candidates `had`, `nhad`, `eqhad`).
 
 3. **A nested, per-layer, two-path allocation.** Static optima for different
    budgets are not reachable from one another by lowering precision only. The
@@ -64,10 +82,14 @@ do, taken from the full texts (line references are kept in the project notes).
 
 ## 3. What is *not* claimed
 
-* Not a better quantiser. QuantMLA's learned transformations improve what a
-  given number of bits preserves; they are orthogonal to deciding *when and
-  where* to spend bits and could be applied underneath our codes (the nested
-  property needs a shared range per group, nothing else).
+* Not a new transformation and not a better quantiser for a fixed
+  configuration. Fixed Hadamard rotations of the MLA cache are a baseline in
+  QuantMLA, and its learned transformations improve further what a given
+  number of bits preserves. They are orthogonal to deciding *when and where*
+  to spend bits and could replace our fixed rotation (the nested property
+  needs a shared range per group, nothing else). We reproduce QuantMLA's
+  round-to-nearest and QuaRot baselines from its equations, not its learned
+  transformations (code unreleased).
 * Not a faster bfloat16 kernel than FlashMLA.
 * Not a mechanism for returning physical memory to another tenant (see
   Elastic KV Cache); the budget is a constraint on bytes in use.
