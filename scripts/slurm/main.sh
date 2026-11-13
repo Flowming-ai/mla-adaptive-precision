@@ -39,8 +39,10 @@ pipeline() {
     # implementation (float32, real text), without and with the basis.
     after basis && stage ref_check      $PY experiments/reference_check.py --model $MODEL --windows 4 --length 1024
 
-    # Quality of fixed configurations in the main storage format.
-    after basis && stage calib_g$N      $PY experiments/calibrate.py --model $MODEL --content-group $G --windows 16 --length 2048
+    # Quality of fixed configurations in the main storage format.  In this
+    # format most single demotions cost less than 0.001 nats, so the table that
+    # orders them is measured on four times the text of the ablations below.
+    after basis && stage calib_g$N      $PY experiments/calibrate.py --model $MODEL --content-group $G --windows 64 --length 2048
     after calib_g$N && stage static_g$N $PY experiments/static_quality.py --model $MODEL --content-group $G --sensitivity $SENS --windows 48
 
     # Full decode step and the share spent reading the cache, with profiler traces.
