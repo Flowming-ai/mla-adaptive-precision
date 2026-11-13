@@ -69,6 +69,7 @@ class ConversionStats:
     bytes_read: int = 0
     bytes_written: int = 0
     seconds: float = 0.0  # wall-clock, measured with synchronisation when profiling is on
+    kernel_seconds: float = 0.0  # part of ``seconds`` spent in the GPU kernels (profiling only)
     events: int = 0
 
     def as_dict(self) -> dict[str, float]:
@@ -578,6 +579,9 @@ class ArenaCache:
                 self.bits[layer, p, index, page] = to_bits
                 touched.add(index)
             worklist = torch.tensor(rows, dtype=torch.int32, device=self.device)
+            if self.profile:
+                torch.cuda.synchronize()
+                k0 = time.perf_counter()
             if from_bits == 16:
                 kc.encode_pages(
                     self.arena, self.arena_bf16, self.arena_f16, worklist,
@@ -589,6 +593,9 @@ class ArenaCache:
                     self.arena, worklist, dim=self.dims[p],
                     from_bits=from_bits, to_bits=to_bits, page=self.page, unit=self.unit,
                 )
+            if self.profile:
+                torch.cuda.synchronize()
+                self.stats.kernel_seconds += time.perf_counter() - k0
             for src in release:
                 self.alloc.free(src)
             self.stats.pages += len(items)

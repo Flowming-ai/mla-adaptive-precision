@@ -1,0 +1,81 @@
+"""Measure the sensitivity table of a model and check the additivity assumption.
+
+Calibration text comes from the WikiText-103 *training* split; nothing from the
+test split is touched here.  Outputs (under ``results/``):
+
+* ``sensitivity_<model>_g<G>.json``   loss increase per (layer, path, bits)
+* ``additivity_<model>_g<G>.csv``     predicted vs measured loss of mixed plans
+* ``ladder_<model>_g<G>.csv``         the demotion ladder derived from the table
+
+Example::
+
+    python experiments/calibrate.py --model models/DeepSeek-V2-Lite --windows 16
+"""
+
+from __future__ import annotations
+
+import argparse
+
+from mlakv.calib.sensitivity import check_additivity, measure_sensitivity, random_plans
+from mlakv.data.text import token_windows, tokenized_articles
+from mlakv.policy.plan import demotion_ladder, ladder_profile, optimal_static_plan
+from mlakv.utils.run import RESULTS, geometry_of, load_model, model_tag, write_rows
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--windows", type=int, default=16, help="calibration windows")
+    ap.add_argument("--length", type=int, default=2048, help="tokens per window")
+    ap.add_argument("--articles", type=int, default=400, help="training articles to draw from")
+    ap.add_argument("--content-group", type=int, default=64,
+                    help="content coordinates per scale; 0 = one scale per token")
+    ap.add_argument("--recent-pages", type=int, default=2)
+    ap.add_argument("--page-size", type=int, default=64)
+    ap.add_argument("--additivity-plans", type=int, default=24)
+    ap.add_argument("--seed", type=int, default=0)
+    args = ap.parse_args()
+
+    model, tokenizer = load_model(args.model)
+    cfg = model.config
+    geometry = geometry_of(cfg, args.content_group)
+    docs = tokenized_articles(tokenizer, "train", max_articles=args.articles)
+    windows = token_windows(docs, args.length, 2 * args.windows, cfg.bos_token_id, args.seed, shuffle=True)
+    calib = [w.unsqueeze(0) for w in windows[: args.windows]]
+    held_out = [w.unsqueeze(0) for w in windows[args.windows :]]  # for the additivity check
+    skip = (args.recent_pages + 1) * args.page_size  # positions that never read a quantised page
+    kw = dict(recent_pages=args.recent_pages, page_size=args.page_size, skip_first=skip)
+
+    table = measure_sensitivity(model, calib, geometry, progress=True, **kw)
+    table.meta.update({"model": args.model, "windows": args.windows, "length": args.length,
+                       "split": "wikitext-103 train", "seed": args.seed})
+    tag = f"{model_tag(args.model)}_g{args.content_group}"
+    table.save(RESULTS / f"sensitivity_{tag}.json")
+
+    # Ladder and its predicted profile.
+    ladder = demotion_ladder(table, geometry)
+    profile = ladder_profile(ladder, cfg.num_hidden_layers, geometry)
+    rows = [{"rung": 0, "bytes_per_token": profile[0][1], "predicted_dnll": 0.0}]
+    for step, (k, size, loss) in zip(ladder, profile[1:]):
+        rows.append({"rung": k, "layer": step.layer, "path": step.path, "from_bits": step.from_bits,
+                     "to_bits": step.to_bits, "dloss": step.dloss, "dbytes": step.dbytes,
+                     "bytes_per_token": size, "predicted_dnll": loss})
+    write_rows(RESULTS / f"ladder_{tag}.csv", rows, vars(args))
+
+    # Additivity: random mixed plans plus the static optima at a few budgets,
+    # measured on windows that were not used to fill the table.
+    full = profile[0][1]
+    plans = random_plans(cfg.num_hidden_layers, args.additivity_plans, seed=args.seed)
+    kinds = ["random"] * len(plans)
+    for fraction in (0.6, 0.45, 0.3, 0.22, 0.16):
+        plans.append(optimal_static_plan(table, geometry, fraction * full))
+        kinds.append(f"optimum@{fraction}")
+    rows = check_additivity(model, held_out, table, geometry, plans, **kw)
+    for row, kind in zip(rows, kinds):
+        row["kind"] = kind
+    write_rows(RESULTS / f"additivity_{tag}.csv", rows, vars(args))
+    print(f"wrote sensitivity, ladder and additivity files with tag {tag}")
+
+
+if __name__ == "__main__":
+    main()
