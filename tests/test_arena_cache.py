@@ -214,7 +214,7 @@ def test_budget_blocks_growth_until_memory_is_freed():
     pair.arena.set_budget(pair.arena.bytes_used())  # no headroom left
     with pytest.raises(OutOfBudget):
         pair.arena.set_active([0])
-        pair.arena._grow(pair.arena._slot_of[0], 1)
+        pair.arena._grow([pair.arena._slot_of[0]], 1)
     for layer in range(2):
         pair.arena.demote(layer, "c", [(0, p) for p in range(3)], 4)
         pair.ref.set_page_codec(0, layer, "c", range(3), I4)
@@ -320,3 +320,78 @@ def test_demoting_several_layers_at_once_equals_layer_by_layer():
     for out_a, out_r in pair.step([0, 1]):  # and the kernels read the result correctly
         _close(out_a, out_r, TOL_BF16)
     assert pair.arena.demote_layers([0, 1], "c", pages, 4) == 0  # nothing left to do
+
+
+def test_compaction_makes_room_for_new_pages_and_keeps_every_value():
+    """The failure of the first full-size run, in miniature.
+
+    Pages demoted in place leave their blocks half free.  New pages need whole
+    blocks, so without compaction the cache runs out of them while most of the
+    arena is unused.  With it the cache keeps growing, and every stored value
+    and every kernel output still equals the reference.
+    """
+    cfg = _config()
+    page_bytes = PAGE * 64 * 2  # one bfloat16 content page = one largest block
+    pair = Pair(cfg, capacity=24 * page_bytes)
+    pair.add(0)
+    pair.step([0], n=8 * PAGE)
+    for layer in range(cfg.num_hidden_layers):
+        pair.demote(layer, "c", 0, range(7), 4)
+        pair.demote(layer, "r", 0, range(7), 4)
+    alloc = pair.arena.alloc
+    added = 0
+    while alloc.can_supply([(page_bytes, cfg.num_hidden_layers)]):  # use up the whole blocks
+        pair.step([0], n=PAGE)
+        added += 1
+    assert added > 0 and pair.arena.stats.compactions == 0
+    assert alloc.capacity_bytes - alloc.used_bytes > 4 * cfg.num_hidden_layers * page_bytes  # plenty is free
+    for _ in range(3):
+        for out_a, out_r in pair.step([0], n=PAGE):  # these pages exist only thanks to compaction
+            _close(out_a, out_r, TOL_BF16)
+    assert pair.arena.stats.compactions >= 1 and pair.arena.stats.bytes_moved > 0
+    pair.check_storage(0)
+    for out_a, out_r in pair.step([0]):  # a kernel read over moved and unmoved pages
+        _close(out_a, out_r, TOL_BF16)
+    alloc.check_invariants()
+
+
+def test_compaction_at_random_moments_never_changes_the_cache():
+    """Random growth, demotions, frees and compactions against the reference backend."""
+    cfg = _config()
+    pair = Pair(cfg, capacity=1 << 21)
+    rng = np.random.default_rng(0)
+    alive = []
+    next_id = 0
+    for step in range(60):
+        if len(alive) < 3 and (not alive or rng.random() < 0.3):
+            pair.add(next_id)
+            alive.append(next_id)
+            pair.step([next_id], n=int(rng.integers(20, 70)))
+            next_id += 1
+        seq = int(rng.choice(alive))
+        action = rng.random()
+        if action < 0.35:
+            pair.step([seq], n=int(rng.choice([1, 5, PAGE])))
+        elif action < 0.75:
+            body = pair.arena.num_pages(seq) - 1
+            if body > 0:
+                pages = sorted(set(rng.integers(0, body, size=3).tolist()))
+                layer, path, bits = int(rng.integers(0, 2)), str(rng.choice(["c", "r"])), int(rng.choice([8, 4, 2]))
+                todo = [p for p in pages if pair.arena.page_bits(seq, layer, path)[p] > bits]
+                if todo:
+                    pair.demote(layer, path, seq, todo, bits)
+        elif action < 0.9:
+            pair.arena.compact()
+        elif len(alive) > 1:
+            alive.remove(seq)
+            pair.arena.free_sequence(seq)
+            pair.ref.free_sequence(seq)
+        if step % 10 == 9:
+            pair.arena.compact()
+            pair.arena.alloc.check_invariants()
+            for s in alive:
+                pair.check_storage(s)
+    for out_a, out_r in pair.step(alive):
+        _close(out_a, out_r, TOL_BF16)
+    assert pair.arena.stats.compactions > 0
+

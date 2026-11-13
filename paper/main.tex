@@ -163,9 +163,12 @@ sizes without internal fragmentation and counts the live bytes that the budget
 $B(t)$ constrains. A demotion overwrites the beginning of the page's own block
 with the smaller representation and returns the tail of the block. One warp
 walks the page token by token, and the destination of a token never reaches the
-source of the next one, so the overwrite is safe. Pages never move and a
-demotion needs no free memory, which matters precisely when the cache is full.
-The page that receives new tokens is always exact.
+source of the next one, so the overwrite is safe. A demotion needs no free
+memory, which matters precisely when the cache is full. The returned tails are
+smaller than a new page, so when no whole block is left the cache compacts the
+arena: half-free blocks are paired and the used half of one is copied into the
+free half of the other, after which at most one free block of each smaller size
+remains. The page that receives new tokens is always exact.
 
 \subsection{Read kernels}
 A decode step evaluates \eqref{eq:absorbed} for one query per head against all

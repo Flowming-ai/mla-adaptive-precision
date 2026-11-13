@@ -158,6 +158,11 @@ def main() -> None:
     ap.add_argument("--high", type=float, default=1.0,
                     help="high budget, as a multiple of the bfloat16 bytes of max_batch mean-length sequences")
     ap.add_argument("--low", type=float, default=0.35, help="low budget, same unit")
+    ap.add_argument("--arena", type=float, default=1.05,
+                    help="size of the arena as a multiple of the high budget.  The cache never needs more\n"
+                         "than its highest budget; the margin covers the scale pages allocated just before\n"
+                         "a page shrinks and the fragmentation that compaction cannot remove (less than\n"
+                         "one largest block)")
     ap.add_argument("--period", type=float, default=6.0,
                     help="period of the budget trace, in units of the measured service time of a request")
     ap.add_argument("--duty", type=float, default=0.4)
@@ -206,7 +211,7 @@ def main() -> None:
 
     def new_cache():
         return ArenaCache(
-            cfg, int(1.3 * high) + (64 << 20), max_slots=args.max_batch, max_tokens=max_tokens,
+            cfg, int(args.arena * high) + (4 << 20), max_slots=args.max_batch, max_tokens=max_tokens,
             page_size=args.page_size, split_pages=args.split_pages,
             content_group=geometry.content_group,
         )
@@ -291,6 +296,9 @@ def main() -> None:
             row = {"policy": policy, "seed": seed, "trace": args.trace, **summary,
                    "conversion_pages": cache.stats.pages,
                    "conversion_gib_read": cache.stats.bytes_read / 2**30,
+                   "compactions": cache.stats.compactions,
+                   "compaction_gib_moved": cache.stats.bytes_moved / 2**30,
+                   "compaction_s": cache.stats.compaction_seconds,
                    "demotions": controller.demotions, "relaxations": controller.relaxations,
                    "budget_high_gib": high / 2**30, "budget_low_gib": low / 2**30,
                    "service_s": service, "arrival_rate": rate, "period_s": period,
@@ -317,6 +325,10 @@ def main() -> None:
             torch.cuda.empty_cache()
             save()
     save()
+    failed = [f"{row['policy']} (seed {row['seed']})" for row in state["rows"].values() if row.get("error")]
+    if failed:
+        # The other runs are saved; a later start repeats only the failed ones.
+        raise SystemExit(f"{len(failed)} runs failed: {', '.join(failed)}")
 
 
 if __name__ == "__main__":

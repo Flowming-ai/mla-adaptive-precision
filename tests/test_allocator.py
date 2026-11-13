@@ -1,4 +1,4 @@
-"""Buddy allocator: tiling, coalescing, budget and byte accounting."""
+"""Buddy allocator: tiling, coalescing, budget, byte accounting and compaction."""
 
 from __future__ import annotations
 
@@ -115,3 +115,85 @@ def test_shrinking_a_block_in_place():
     a.free(other)
     a.check_invariants()
     assert a.used_bytes == 0 and len(a._free[a.max_order]) == 4
+
+
+def test_in_place_shrinking_fragments_the_arena_and_compaction_repairs_it():
+    """Eight pages demoted in place leave half of the arena free and no room for one page."""
+    a = BuddyAllocator(8 * 64 * KIB)
+    pages = [a.alloc(64 * KIB) for _ in range(8)]
+    for block in pages:
+        a.shrink(block, 32 * KIB)
+    assert a.used_bytes == 8 * 32 * KIB
+    assert not a.can_supply([(64 * KIB, 1)])
+    with pytest.raises(OutOfArena):
+        a.alloc(64 * KIB)
+    plan = a.compact()
+    a.check_invariants()
+    ((order, regions, moved),) = plan
+    assert order == a.order_for(32 * KIB) and len(regions) == 4 and len(moved) == 4
+    assert a.used_bytes == 8 * 32 * KIB  # compaction moves memory, it does not free any
+    assert a.can_supply([(64 * KIB, 4)]) and not a.can_supply([(64 * KIB, 5)])
+    for _ in range(4):
+        a.alloc(64 * KIB)
+    a.check_invariants()
+
+
+def _random_state(rng: random.Random, top_blocks: int = 64):
+    """An allocator after a random mix of allocations, in-place shrinks and frees."""
+    a = BuddyAllocator(top_blocks * 64 * KIB)
+    live = []
+    for _ in range(rng.randint(50, 400)):
+        r = rng.random()
+        try:
+            if r < 0.5:
+                live.append(a.alloc(rng.choice([64 * KIB, 8 * KIB, KIB, 128])))
+            elif r < 0.8 and live:
+                block = rng.choice(live)
+                if a.block_bytes(block) > 128:
+                    a.shrink(block, max(128, a.block_bytes(block) // rng.choice([2, 4, 8])))
+            elif live:
+                a.free(live.pop(rng.randrange(len(live))))
+        except (OutOfArena, OutOfBudget):
+            pass
+    return a, live
+
+
+def test_compaction_after_random_workloads():
+    """A pass leaves at most one free block per order below the largest and loses no block."""
+    rng = random.Random(1)
+    for _ in range(100):
+        a, live = _random_state(rng)
+        used = a.used_bytes
+        sizes = {block: a.block_bytes(block) for block in live}
+        plan = a.compact()
+        a.check_invariants()
+        assert a.used_bytes == used
+        now = {block: block for block in live}  # original offset -> current offset
+        origin = {block: block for block in live}  # current offset -> original offset
+        for _, regions, moved in plan:
+            touched = [x for pair in regions for x in pair]
+            assert len(set(touched)) == len(touched)  # copies of one order never overlap
+            for old, new in moved:
+                first = origin.pop(old)
+                origin[new] = first
+                now[first] = new
+        assert set(now.values()) == set(a._order_of)
+        assert all(a.block_bytes(now[block]) == size for block, size in sizes.items())
+        assert all(len(a._free[k]) <= 1 for k in range(a.max_order))
+        assert a.compact() == []  # nothing left to do
+
+
+def test_can_supply_predicts_bulk_allocation():
+    rng = random.Random(2)
+    for _ in range(100):
+        a, _ = _random_state(rng, top_blocks=16)
+        requests = [(64 * KIB, rng.randint(0, 6)), (8 * KIB, rng.randint(0, 40)), (128, rng.randint(0, 200))]
+        predicted = a.can_supply(requests)
+        try:
+            for nbytes, count in requests:  # largest first, as can_supply assumes
+                a.alloc_many(nbytes, count, enforce_budget=False)
+            possible = True
+        except OutOfArena:
+            possible = False
+        assert predicted == possible
+

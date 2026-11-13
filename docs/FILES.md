@@ -44,8 +44,8 @@ written for this project. Files copied from elsewhere are only in
 | File | Purpose |
 |---|---|
 | `cache/reference.py` | `ReferenceCache`: dense, slow, exact definition of cache semantics; oracle for the GPU cache and backend of the quality-only experiments. |
-| `cache/allocator.py` | `BuddyAllocator`: power-of-two blocks, byte accounting, budget, in-place `shrink`. |
-| `cache/arena.py` | `ArenaCache`: the paged mixed-precision GPU cache (page tables, work lists, append, read, in-place demotion of one layer or of several layers in one kernel launch, accounting). |
+| `cache/allocator.py` | `BuddyAllocator`: power-of-two blocks, byte accounting, budget, in-place `shrink`, compaction of half-free blocks (bookkeeping). |
+| `cache/arena.py` | `ArenaCache`: the paged mixed-precision GPU cache (page tables, work lists, append, read, in-place demotion of one layer or of several layers in one kernel launch, compaction, accounting). |
 
 ### GPU kernels (`kernels/`, Triton)
 
@@ -123,7 +123,7 @@ written for this project. Files copied from elsewhere are only in
 | `test_model_equivalence.py` | Our model equals the Hugging Face reference; latent path equals decompressed path. |
 | `test_codecs.py` | Error bounds, the nesting property, packing layout, baseline quantisers, byte accounting. |
 | `test_reference_cache.py` | Incremental decode equals the full forward; demoted decode equals the simulation. |
-| `test_allocator.py` | Tiling, coalescing, budget, bulk allocation, in-place shrinking. |
+| `test_allocator.py` | Tiling, coalescing, budget, bulk allocation, in-place shrinking, compaction. |
 | `test_arena_cache.py` (GPU) | GPU storage bit-identical to the reference for every precision pair; kernel outputs within operand-rounding tolerance. |
 | `test_end_to_end_gpu.py` (GPU) | Whole model through kernels, reference cache and simulation; the engine on the GPU cache. |
 | `test_policy.py` | Static allocation equals brute force; ladder is nested, monotone and optimal on convex tables. |

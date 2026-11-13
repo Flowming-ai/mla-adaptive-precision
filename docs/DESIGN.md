@@ -124,11 +124,28 @@ only available in the simulated/reference path.
   bytes of live blocks; that count is what the *budget* constrains.
 * **In-place demotion.** A demotion overwrites the beginning of the page's own
   block with the smaller representation and then shrinks the block, returning
-  its tail. Pages never move, no page-table entry changes, and - important
-  under pressure - a demotion needs no free memory. The conversion kernels are
-  safe to run in place because one warp walks a page token by token and a
-  token's destination never reaches the next token's source
-  (`kernels/convert.py`).
+  its tail. No page-table entry changes and - important under pressure - a
+  demotion needs no free memory. The conversion kernels are safe to run in
+  place because one warp walks a page token by token and a token's destination
+  never reaches the next token's source (`kernels/convert.py`).
+* **Compaction.** The tail a demotion returns is a smaller block whose buddy is
+  still in use, so it cannot merge into a block large enough for a new
+  bfloat16 page. The first full-size run made this visible: with every page
+  demoted to 8 bits, half of the arena was free and no page could be
+  allocated. When the free blocks cannot supply the pages of a step, the cache
+  therefore compacts the arena (`ArenaCache.compact`): for every block size the
+  half-free parent blocks are paired and the used half of one is copied into
+  the free half of the other, which fills one parent and frees the other
+  entirely. After a pass at most one free block of each size below the largest
+  remains (less than one largest block is lost). Only page-table entries
+  change; work lists hold page numbers and stay valid. Compaction is lazy - it
+  runs when an allocation would fail, typically during the prefill of a new
+  request, which allocates dozens of pages at once - and its cost is recorded
+  (`compactions`, `compaction_gib_moved`, `compaction_s` in the serving
+  results).
+* **Arena size.** The arena is sized for the highest budget plus 5% (scale
+  pages are allocated just before their page shrinks; fragmentation that
+  compaction cannot remove is below one block).
 * **Invariants.** The last allocated page of a sequence (the tail page, which
   receives new tokens) is always exact; precision only goes down.
 
