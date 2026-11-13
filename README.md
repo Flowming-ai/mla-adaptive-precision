@@ -44,10 +44,12 @@ changed, `docs/FILES.md` describes every file.
 git clone https://github.com/Flowming-ai/mla-adaptive-precision.git
 cd mla-adaptive-precision
 uv sync
-make test          # 112 tests (GPU tests are skipped without CUDA)
+make test          # 114 tests (GPU tests are skipped without CUDA)
 ```
 
-Python 3.12, PyTorch 2.15, Triton 3.9; versions are locked in `uv.lock`.
+Python 3.12, PyTorch 2.11 (CUDA 12.8 build), Triton 3.6; all versions are locked
+in `uv.lock`. The same environment was used on both GPUs of this project
+(NVIDIA H200 and RTX 5060 Ti).
 
 ## Quick start
 
@@ -81,7 +83,19 @@ make figures       # every figure from the raw CSV files in results/
 ```
 
 `docs/REPRODUCE.md` lists the command for every experiment, the data splits and
-the hardware. Models and datasets are fetched with `scripts/download.py`.
+the hardware. In short:
+
+```bash
+python scripts/download.py --model deepseek-ai/DeepSeek-V2-Lite   # pinned revision, SHA-256 checked
+python scripts/check_checkpoint.py models/DeepSeek-V2-Lite        # checkpoint matches the model definition
+python scripts/prepare_data.py --tokenizer models/DeepSeek-V2-Lite  # WikiText-103 and LongBench
+bash scripts/slurm/main.sh                                        # all main experiments, stage by stage
+```
+
+The pipelines in `scripts/slurm/` are plain shell scripts; under Slurm they are
+submitted with `scripts/slurm/submit_wrapper.sh`. Every stage has its own log,
+a finished stage is not repeated when a job is resubmitted, and the long
+experiments continue from the runs they already finished.
 
 ## Results
 
@@ -93,8 +107,8 @@ RTX 5060 Ti; `results/kernel_latency_rtx5060ti_*.csv`).
 ![Read latency](figures/kernel_latency_rtx5060ti.png)
 
 With one scale per token the 4-bit cache is read faster than the exact cache
-once the batch holds more than about 32,000 cached tokens, and 1.6 times faster
-at one million tokens (1.99 ms versus 3.27 ms for 32 sequences of 32K tokens).
+once the batch holds about 32,000 cached tokens or more, and 1.6 times faster
+at one million tokens (2.07 ms versus 3.35 ms for 32 sequences of 32K tokens).
 Below the crossover the exact cache is faster, because a mixed-precision read
 needs one more kernel launch. With eight scales per token (groups of 64
 coordinates) the product with the scale has to be formed element by element and
@@ -102,9 +116,9 @@ the low-precision reads are not faster than the exact read on this GPU.
 
 **Cost of in-place demotion** (`results/conversion_cost_rtx5060ti.csv`).
 Demoting one layer of eight 16K-token sequences (2,040 pages) takes 1.5 to
-2.4 ms, of which 0.1 to 0.5 ms are the GPU kernel (220 to 310 GiB/s) and the
-rest is host-side bookkeeping. The total equals 3.7 to 5.1 decode reads of
-that layer.
+2.8 ms, of which 0.1 to 0.5 ms are the GPU kernel (220 to 300 GiB/s for the
+content latent) and the rest is host-side bookkeeping. The total equals 3.0 to
+5.3 decode reads of that layer.
 
 ## Licence
 

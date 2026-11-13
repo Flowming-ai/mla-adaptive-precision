@@ -10,12 +10,12 @@ this project.
 
 | Source | Licence | How it enters this repository | Modified? |
 |---|---|---|---|
-| DeepSeek-V2-Lite reference model code (Hugging Face, revision `604d5664`) | Apache-2.0 (file headers) | `third_party/deepseek_v2/*.py`, `config.json`: copied verbatim, used as test oracle | No |
+| DeepSeek-V2-Lite reference model code (Hugging Face, revision `604d5664`) | Apache-2.0 (file headers) | `third_party/deepseek_v2/*.py`, `config.json`: copied verbatim, used as oracle in the tests and in `experiments/reference_check.py` | No |
 | DeepSeek-V2-Lite / -Chat weights | DeepSeek Model Licence | downloaded by `scripts/download.py` into `models/` (not in the repository) | No |
 | LongBench (THUDM, commit `2e00731f`) | MIT | `third_party/longbench/`: prompt templates and generation limits are read at run time; `metrics.py`, `eval.py`, `pred.py` kept as reference | No |
-| LongBench data, WikiText-103 | MIT / CC BY-SA 3.0 | downloaded into `data/` (not in the repository) | No |
-| PyTorch 2.15, Triton 3.9 | BSD-3 / MIT | libraries; all GPU kernels are written in Triton | No |
-| `transformers`, `tokenizers`, `safetensors`, `datasets`, `huggingface_hub`, `numpy`, `pandas`, `matplotlib` | Apache-2.0 / BSD | libraries (`transformers` is needed only to instantiate the reference model in the tests) | No |
+| LongBench data, WikiText-103 | MIT / CC BY-SA 3.0 | downloaded by `scripts/prepare_data.py` into `data/` (not in the repository) | No |
+| PyTorch 2.11, Triton 3.6 | BSD-3 / MIT | libraries; all GPU kernels are written in Triton | No |
+| `transformers`, `tokenizers`, `safetensors`, `datasets`, `huggingface_hub`, `numpy`, `pandas`, `matplotlib` | Apache-2.0 / BSD | libraries (`transformers` is needed only to instantiate the reference model) | No |
 
 Exact versions are pinned in `uv.lock`; the hardware and library versions of
 every result are stored next to it as `results/*_env.json`.
@@ -26,10 +26,17 @@ every result are stored next to it as `results/*_env.json`.
 `configuration_deepseek.py`, `config.json`; SHA-256 sums in
 `third_party/README.md`.
 
-**Use.** `tests/conftest.py` imports the two Python files as a package, builds a
-miniature `DeepseekV2ForCausalLM` with random weights and copies the weights
-into our model. `tests/test_model_equivalence.py` then compares logits. The
-files are never imported by the `mlakv` package itself.
+**Use.** The two Python files are imported, as they are, by
+`src/mlakv/utils/reference.py`, and only for two comparisons:
+
+* `tests/conftest.py` builds a miniature `DeepseekV2ForCausalLM` with random
+  weights and copies the weights into our model;
+  `tests/test_model_equivalence.py` then compares logits.
+* `experiments/reference_check.py` loads the *released* checkpoint into the
+  reference class with its own `from_pretrained` and into our model with our
+  loader, and compares logits and losses on WikiText-103 text.
+
+No result of this project is produced with the reference files.
 
 **Why we did not use the reference model directly.** Its attention forward
 (`DeepseekV2Attention.forward`, line 867) hands *decompressed* per-head keys and
@@ -60,6 +67,12 @@ different, nine times larger object.
   to the reference;
 * absorbed (latent-cache) path vs. our decompressed path: `1.4e-13`;
 * dense vs. grouped MoE: `1.1e-14`.
+
+The same comparison with the released weights of DeepSeek-V2-Lite on real text
+is in `results/reference_check_deepseek-v2-lite.csv`
+(`experiments/reference_check.py`); `scripts/check_checkpoint.py` verifies that
+all 5,291 tensors of the checkpoint (15.7 billion values) have a counterpart of
+the same shape in our model and vice versa.
 
 ## 3. LongBench
 
@@ -102,9 +115,11 @@ No code was copied for these; the implementations were written from the papers.
   with `d_c = 512`, `d_r = 64`, 27 layers) is the main model. Its weights are
   used unchanged, in bfloat16. `-Chat` is used for LongBench.
 * **Small MLA model** (`scripts/train_small.py`): trained by us on the
-  WikiText-103 training split; same cache structure at a size that fits a
-  16 GB GPU.
+  WikiText-103 training split on windows of 4,096 tokens; same cache structure
+  at a size that fits a 16 GB GPU. It is never evaluated on contexts longer
+  than the windows it was trained on.
 * **WikiText-103** (`Salesforce/wikitext`, raw): training split for calibration
-  and for training the small model, validation split for tuning, test split for
-  every reported perplexity.
+  and for training the small model, validation split for monitoring that
+  training, test split for every reported perplexity and for the text of the
+  serving requests.
 * **LongBench-E**: evaluation only.

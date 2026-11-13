@@ -169,15 +169,17 @@ Codes are loaded as bytes and never written back de-quantised.
   the `[H, tokens]` score tile and the softmax weights by the scale instead of
   the `[tokens, d]` code tile: one multiply per cached number is saved.
 
-### 5.3 Kernel tuning (measured on an RTX 5060 Ti, sm_120, Triton 3.9)
+### 5.3 Kernel tuning (measured on an RTX 5060 Ti, sm_120)
 
 These observations fixed the defaults; the raw numbers are in
-`results/kernel_latency_rtx5060ti_*.csv`.
+`results/kernel_latency_rtx5060ti_*.csv`. The exploration was done with Triton
+3.9; the final kernels were validated again and re-measured with the pinned
+Triton 3.6 (same conclusions, latencies within 4 %).
 
 | Observation | Consequence |
 |---|---|
 | The element-wise scale multiply was the dominant cost of the integer path (8-bit content, 262k tokens: 0.75 ms with, 0.43 ms without; bfloat16: 0.68 ms). | Scale folding; `content_group = d_c` as the fast configuration. |
-| Re-ordering sub-byte fields with `tl.interleave` made 4-bit and 2-bit reads slower than 8-bit reads. | Streams. |
+| Re-ordering sub-byte fields with `tl.interleave` made 4-bit and 2-bit reads slower than 8-bit reads, and under Triton 3.6 it returned wrong values for narrow latents. | Streams; no kernel uses `tl.interleave`. A stream narrower than 16 coordinates (only in the miniature test models) is multiplied by a broadcast product, since `tl.dot` needs an inner dimension of at least 16. |
 | Tiles of 64 tokens exceed the shared memory Triton needs; 32 tokens with 4 warps was fastest for every precision. | `BLOCK = 32`, `num_warps = 4`. |
 | The 1-D load of the per-token scale is about 25 % faster in its masked form than unmasked or as a 2-D load (identical values). | The (always true) mask is kept on that load, with a comment. |
 | `x / s` compiles to a fast division that is not correctly rounded; codes differed from the host codec in 3 of 6,400 elements. | `tl.div_rn` in the encode kernel; codes are bit-identical since. |
@@ -199,6 +201,14 @@ checked on mixed plans and on held-out windows (`check_additivity`).
 programming: the best plan for a fixed bytes-per-token budget under the
 additive model. This is the strongest form of "static sensitivity allocation".
 
+Both allocators (this one and the ladder below) read the *conservative* table
+`max(delta, 0) + z * stderr` with `z = 2`, made monotone in the bit width
+(`SensitivityTable.conservative`). Many measured increases are smaller than
+their standard error; taken at face value, a noisy negative value would make
+an allocator believe that lowering a layer improves the model. With the upper
+confidence bound an item is only demoted early if the measurement shows that it
+is cheap.
+
 ### 6.3 The demotion ladder (ours)
 
 An online controller cannot use the static optima of different budgets: going
@@ -216,7 +226,11 @@ key gets its own budget.
 rungs in force).
 
 * **Protected window.** The tail page, the `recent_pages` pages before it and
-  optionally the first pages are never touched.
+  the first `sink_pages` pages of a sequence are never touched. The
+  experiments use two recent pages and one sink page (64 tokens): the first
+  tokens of a sequence receive attention from every later position, and
+  QuantMLA protects them as well, so the comparison is like for like. The
+  ablations `-nowindow` and `-nosink` remove the two protections.
 * **Ageing.** Before a token is written, pages that left the window are stored
   with the plan of the current level.
 * **Pressure.** If an allocation does not fit under the high-water mark, rungs
@@ -224,8 +238,10 @@ rungs in force).
   until usage is under the low-water mark or the floor (the deepest level the
   operator allows) is reached. The gap between the marks batches conversions.
 * **Relaxing.** Stored pages cannot get their bits back, but new pages can be
-  written better again. The level decreases by one rung after usage has stayed
-  below a threshold for a number of consecutive steps (hysteresis).
+  written better again. After usage has stayed below a threshold for a number
+  of consecutive steps (hysteresis) the level returns to zero, i.e. new pages
+  are stored exactly again; pressure that comes back later re-applies rungs as
+  needed. (`relax_step` selects a rung-by-rung return instead.)
 * A controller with `adaptive=False` keeps its level; with the appropriate
   ladder it implements every static baseline, so all policies share one code
   path.
@@ -254,6 +270,16 @@ every generated token has a latency and a loss. Arrivals and budget changes
 live on a virtual clock that advances by the measured duration of each action,
 so the load is open-loop. Conversion time is part of the clock and thus of
 every latency that is reported.
+
+The time scale of a workload is tied to the machine it runs on. Before the
+runs, the experiment measures the *service time* of one full batch of
+simultaneous requests on the exact cache without memory pressure (after
+compiling all kernels and one discarded warm-up run). The arrival rate is a
+fixed fraction of the resulting capacity (offered load 0.8 by default) and the
+budget trace changes every few service times. The same script therefore
+produces a comparable experiment on a 16 GB card with the small model and on an
+H200 with DeepSeek-V2-Lite, and every policy of a seed sees the same arrivals
+and the same budget trace.
 
 Known simplifications, stated here so that results are read correctly:
 
