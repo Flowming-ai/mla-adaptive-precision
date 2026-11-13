@@ -125,9 +125,11 @@ that. Dividing every channel by its root-mean-square value makes the
 coordinates of a token alike and lowers the mean squared error fivefold - as
 much as the rotation does - but the loss stays at 0.12, while the mid-tread
 code of the third row has the mean squared error of the first row and loses
-0.002. Nor is it a constant offset: the mean of the error over tokens is below
-0.03% of the energy of the latents for every candidate (`mean_relative_bias`
-in the study).
+0.002. Nor is it a constant offset (`mean_relative_bias` in the study): at 4
+bits the mean of the error over tokens is below 0.03% of the energy of the
+latents for every candidate, the failing ones included, and at 2 bits it is
+the same for mid-rise and mid-tread codes with one scale per token (1.9% and
+1.7%), whose losses differ fifty-fold.
 
 `experiments/attention_shift.py` looks at one layer at a time, with exact and
 quantised tokens competing in the same softmax as they do in the cache. In the
