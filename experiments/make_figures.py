@@ -239,7 +239,7 @@ def fig_codec_study(model: str) -> bool:
     if not widths:
         return False
     token = f".g{max(widths)}"
-    names = lambda cand, bits: cand.format(b=bits).replace(".g512", token)  # noqa: E731
+    names = lambda cand, bits: cand.format(b=bits).replace(".g512", token)
     shift_file = RESULTS / f"attention_shift_{model}.csv"
     panels = 2 if shift_file.exists() else 1
     fig, axes = plt.subplots(1, panels, figsize=(WIDE if panels == 2 else COL, 1.9),
