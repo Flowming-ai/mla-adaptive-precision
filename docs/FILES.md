@@ -95,6 +95,7 @@ written for this project. Files copied from elsewhere are only in
 | `conversion_cost.py` | `results/conversion_cost_<gpu>.csv`: cost of every demotion, kernel and host part. |
 | `e2e_decode.py` | `results/e2e_decode_<model>_<gpu>.csv`: full decode-step latency (median, 95th percentile), and in a second, synchronised timing the share of the cache read; optionally profiler traces of three decode steps in `results/traces/` (Chrome trace and per-operation summary), recorded after all timings. |
 | `calibrate.py` | `results/sensitivity_*.json`, `ladder_*.csv`, `additivity_*.csv`. |
+| `codec_study.py` | `results/codec_study_<model>.csv`, `..._latents.csv`: design study of the storage format in simulation - rounding rule, group size and basis of the content latent; statistics of the latents per layer. |
 | `static_quality.py` | `results/static_quality_*.csv`: perplexity of every fixed configuration on WikiText-103 test. |
 | `longbench_eval.py` | `results/longbench_*.csv` and predictions; continues an interrupted run. |
 | `serving.py` | `results/serving_*.csv`, timelines and per-token data: the dynamic experiment; saves after every run and continues an interrupted experiment. |

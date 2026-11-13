@@ -52,4 +52,7 @@ for LOW in 0.2 0.5 0.7; do
     need $S512 $DIPS && stage serving_low_$LOW $SERVE $SAME --trace dips --requests 200 --seeds 0 1 \
         --low $LOW --tag _low$LOW --policies $CORE
 done
+
+# Design study of the storage format (simulation only; independent of the stages above).
+stage codec_study $PY experiments/codec_study.py --model $MODEL
 finish
