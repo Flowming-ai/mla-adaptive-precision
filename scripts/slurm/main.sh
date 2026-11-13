@@ -47,6 +47,10 @@ pipeline() {
     # (about eighty, half a minute each).
     after basis && stage calib_g$N      $PY experiments/calibrate.py --model $MODEL --content-group $G --windows 64 --length 2048
     after calib_g$N && stage static_g$N $PY experiments/static_quality.py --model $MODEL --content-group $G --sensitivity $SENS --windows 48
+    # How the allocators read the table (pooled estimates, with or without the
+    # test for differences between layers, entry by entry, not at all): the
+    # resulting ladders on held-out windows of the training split.
+    after calib_g$N && stage estimator_check $PY experiments/estimator_check.py --model $MODEL --content-group $G --sensitivity $SENS
 
     # Full decode step and the share spent reading the cache, with profiler traces.
     after basis && stage e2e_decode     $PY experiments/e2e_decode.py --model $MODEL --content-group $G \

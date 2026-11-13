@@ -62,8 +62,8 @@ written for this project. Files copied from elsewhere are only in
 
 | File | Purpose |
 |---|---|
-| `calib/sensitivity.py` | Measures the loss increase per (layer, path, bits); additivity check; converts plans into read specifications. |
-| `policy/plan.py` | `Plan`, `CacheGeometry`, `SensitivityTable` (with the conservative table used by the allocators); exact static allocation; the demotion ladder. |
+| `calib/sensitivity.py` | Measures the loss increase per (layer, path, bits) and per level (all layers of a path at one width), each against a null read; additivity check; converts plans into read specifications. |
+| `policy/plan.py` | `Plan`, `CacheGeometry`, `SensitivityTable` with the pooled estimates the allocators use (random-effects shrinkage per group of entries, mean fixed by the measured level); exact static allocation; the demotion ladder. |
 | `policy/controller.py` | `PrecisionController`: ageing, pressure response, hysteresis; also implements all static policies. |
 
 ### Serving (`serve/`)
@@ -96,7 +96,8 @@ written for this project. Files copied from elsewhere are only in
 | `kernel_latency.py` | `results/kernel_latency_<gpu>_g<G>.csv`: read latency versus context, batch and precision. |
 | `conversion_cost.py` | `results/conversion_cost_<gpu>.csv`: cost of every demotion, kernel and host part. |
 | `e2e_decode.py` | `results/e2e_decode_<model>_<gpu>.csv`: full decode-step latency (median, 95th percentile), and in a second, synchronised timing the share of the cache read; optionally profiler traces of three decode steps in `results/traces/` (Chrome trace and per-operation summary), recorded after all timings. |
-| `calibrate.py` | `results/sensitivity_*.json`, `ladder_*.csv`, `additivity_*.csv`. |
+| `calibrate.py` | `results/sensitivity_*.json`, `estimates_*.csv` (entries next to the pooled estimates), `ladder_*.csv`, `additivity_*.csv`. |
+| `estimator_check.py` | `results/estimator_check_*.csv`: the ladders of four ways to read the sensitivity table, measured on held-out training text (the check that decided how the allocators read it). |
 | `codec_study.py` | `results/codec_study_<model>.csv`, `..._latents.csv`: design study of the storage format in simulation - rounding rule, group size and basis of the content latent; statistics of the latents per layer. |
 | `attention_shift.py` | `results/attention_shift_<model>.csv`: what a candidate format does to the attention of each layer (divergence of the attention distribution, attention mass moved to or from the quantised tokens, change of the layer output). |
 | `static_quality.py` | `results/static_quality_*.csv`: perplexity of every fixed configuration on WikiText-103 test. |
@@ -131,7 +132,7 @@ written for this project. Files copied from elsewhere are only in
 | `test_allocator.py` | Tiling, coalescing, budget, bulk allocation, in-place shrinking, compaction. |
 | `test_arena_cache.py` (GPU) | GPU storage bit-identical to the reference for every precision pair; kernel outputs within operand-rounding tolerance. |
 | `test_end_to_end_gpu.py` (GPU) | Whole model through kernels, reference cache and simulation; the engine on the GPU cache. |
-| `test_policy.py` | Static allocation equals brute force; ladder is nested, monotone and optimal on convex tables. |
+| `test_policy.py` | Static allocation equals brute force; ladder is nested, monotone and optimal on convex tables; pooled estimates (no selection of lucky layers, real differences and clear outliers kept, levels fix the mean). |
 | `test_controller_engine.py` | Calibration shortcuts, controller behaviour, engine losses equal the simulation, pre-emption versus adaptation. |
 | `test_generate.py` | Greedy generation through exact and quantised caches. |
 | `test_longbench_metrics.py` | LongBench metrics and prompt construction. |

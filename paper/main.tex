@@ -206,18 +206,28 @@ tile onto the score tile, which removes one multiply per cached number.
 For every item $(\ell,p)$, layer $\ell$ and path $p\in\{\text{content, RoPE}\}$,
 and every reduced bit width $b$ we measure the loss increase
 $\Delta_{\ell,p}(b)$ on calibration text when only that item is stored at $b$
-bits. Differences are paired per token, and allocation uses the upper confidence
-bound $\max(\Delta,0)+2\,\mathrm{SE}$ so that a step that was not shown to be
-harmless is not treated as free. Assuming additivity (which we check on mixed
-plans), the best \emph{static} plan for a bytes-per-token budget is a
-multiple-choice knapsack that we solve exactly by dynamic programming; this is
-the strongest form of the layer-wise allocations of \cite{kvtuner,multialloc}.
-An online controller cannot use these optima: moving between the optima of two
-budgets may require raising the precision of an item, which is impossible for
-stored tokens. We therefore order all single demotion steps by loss increase per
-byte saved, on the lower convex hull of each item's size--loss curve. The plans
-along this \emph{demotion ladder} are nested, and on convex curves they coincide
-with the static optima.
+bits, paired per token. Two properties of the measurement shape the method.
+First, the model computes in bfloat16: a \emph{null read}, which reads the same
+values but forms the attention sums in another order, already changes the loss
+of 98\% of the tokens (Section~\ref{sec:fixed}). Entries are therefore measured
+against a null read of the same layer. Second, most entries are smaller than
+their standard error $s_\ell$, and an allocator that reads them one by one
+selects the layers whose errors happened to be negative \cite{optimizerscurse}.
+We pool instead: for each path and width, a random-effects model
+\cite{dersimonian} estimates the variance $\tau^2$ between layers; an entry
+$x_\ell$ becomes $\mu+\frac{\tau^2}{\tau^2+s_\ell^2}(x_\ell-\mu)$, entries more
+than three standard deviations from the mean $\mu$ are kept as measured, and the
+mean of the group is set to the loss of lowering \emph{all} layers at once,
+which one run measures with one error instead of $L$. Assuming additivity
+(checked on held-out text), the best \emph{static} plan for a bytes-per-token
+budget is a multiple-choice knapsack that we solve exactly by dynamic
+programming; this is the strongest form of the layer-wise allocations of
+\cite{kvtuner,multialloc}. An online controller cannot use these optima: moving
+between the optima of two budgets may require raising the precision of an item,
+which is impossible for stored tokens. We therefore order all single demotion
+steps by loss increase per byte saved, on the lower convex hull of each item's
+size--loss curve. The plans along this \emph{demotion ladder} are nested, and
+on convex curves they coincide with the static optima.
 
 \subsection{Online controller}
 The controller keeps one integer, the number of ladder rungs in force. The page
@@ -258,7 +268,7 @@ measured durations, including conversions and compaction.
 engine or by a one-pass teacher-forced forward in which every query reads the
 version of each earlier token that it would have seen; the two give identical
 per-token losses in float64, and the GPU cache is bit-identical in storage to its
-reference implementation (143 tests). With the released weights, our model and
+reference implementation (150 tests). With the released weights, our model and
 the reference implementation differ by at most $5\cdot10^{-6}$ in the mean
 absolute logit in float32, with and without the rotations.
 \textbf{Hardware and software.} NVIDIA H200 (141~GB) and RTX~5060~Ti (16~GB);
@@ -306,6 +316,7 @@ one scale per token; ``rotated'' is a randomized Hadamard rotation.}
 \end{figure}
 
 \subsection{Fixed plans and the demotion ladder (H2)}
+\label{sec:fixed}
 \pend{Loss increase on WikiText-103 test versus bytes per token for uniform
 plans, the static optimum, the ladder and the baseline formats; per-layer
 sensitivity; LongBench-E by length bucket. Pending: runs on DeepSeek-V2-Lite.

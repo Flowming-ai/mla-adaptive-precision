@@ -15,7 +15,7 @@ The rest of this document describes how the CSV files themselves are produced.
 git clone https://github.com/Flowming-ai/mla-adaptive-precision.git
 cd mla-adaptive-precision
 uv sync                 # creates .venv with the versions pinned in uv.lock
-make test               # 143 tests; the GPU tests are skipped without CUDA
+make test               # 150 tests; the GPU tests are skipped without CUDA
 ```
 
 Python 3.12, PyTorch 2.11.0 (CUDA 12.8 build), Triton 3.6.0, Linux. The CUDA
@@ -79,7 +79,8 @@ the top of each script describes its output columns and options.
 | Read latency of the kernels | `make kernels` | `kernel_latency_<gpu>_g{512,64}.csv` |
 | Cost of in-place demotion | `make conversion` | `conversion_cost_<gpu>.csv` |
 | Full decode step | `experiments/e2e_decode.py --model models/DeepSeek-V2-Lite` | `e2e_decode_<model>_<gpu>.csv` |
-| Calibration (training split) | `make calibrate` | `sensitivity_*.json`, `ladder_*.csv`, `additivity_*.csv` |
+| Calibration (training split) | `make calibrate` | `sensitivity_*.json`, `estimates_*.csv`, `ladder_*.csv`, `additivity_*.csv` |
+| Choice of the estimator (training split, held-out windows) | `python experiments/estimator_check.py --model <dir> --content-group 0 --sensitivity results/sensitivity_<model>_g512.json` | `estimator_check_*.csv` |
 | Design study of the storage format | `experiments/codec_study.py --model models/DeepSeek-V2-Lite` | `codec_study_<model>.csv`, `..._latents.csv` |
 | Effect of the storage format on attention, per layer | `experiments/attention_shift.py --model models/DeepSeek-V2-Lite` | `attention_shift_<model>.csv` |
 | Perplexity of fixed configurations (test split) | `make static` | `static_quality_*.csv` |

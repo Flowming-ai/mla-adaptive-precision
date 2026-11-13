@@ -59,6 +59,7 @@ pipeline() {
     after train_small && stage small_shift   $PY experiments/attention_shift.py --model $SMALL --windows 2 --length 2048
     after basis_small && stage small_calib   $PY experiments/calibrate.py --model $SMALL --content-group $G --windows 16 --length 2048
     after small_calib && stage small_static  $PY experiments/static_quality.py --model $SMALL --content-group $G --sensitivity $SS --windows 48
+    after small_calib && stage small_check   $PY experiments/estimator_check.py --model $SMALL --content-group $G --sensitivity $SS
     after small_calib && stage small_serving $PY experiments/serving.py --model $SMALL --content-group $G --sensitivity $SS --trace dips \
         --prompt-lengths 1024 2048 3072 --output-length 128
     after basis_small && stage small_e2e $PY experiments/e2e_decode.py --model $SMALL --content-group $G \

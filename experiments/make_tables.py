@@ -3,7 +3,8 @@
 Every table of ``paper/main.tex`` is an ``\\input`` of a file written here, so
 that no number in a table is typed by hand:
 
-``paper/tables/static_<model>.tex``     loss and size of the fixed plans and baselines
+``paper/tables/static_<model>_g<G>.tex``   loss and size of the fixed plans and baselines
+``paper/tables/ladders_<model>_g<G>.tex``  the three ladders at the same byte budgets
 ``paper/tables/serving_<model>_<trace>.tex``  latency, pre-emptions and loss per policy
 ``paper/tables/serving_<model>_depths.tex``   the same for two depths of the budget dips, side by side
 ``paper/tables/longbench_<model>.tex``  LongBench-E scores by context-length bucket
@@ -14,6 +15,7 @@ input file is missing is skipped.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -28,6 +30,7 @@ TABLES = Path(os.environ.get("MLAKV_TABLES") or REPO / "paper" / "tables")
 #: Rows of the static table: (configuration, label, group heading or None).
 STATIC_ROWS = [
     ("bf16", "exact (bfloat16)", "Uniform nested codes"),
+    ("null-read", "exact, sums in another order", None),
     ("C8R8", "8 / 8 bits", None),
     ("C4R4", "4 / 4 bits", None),
     ("C2R4", "2 / 4 bits", None),
@@ -90,7 +93,47 @@ def table_static(model: str, group: int) -> bool:
         lines.append(f"{label} & {int(row.bytes_per_token):,} & {full / row.bytes_per_token:.2f}$\\times$ & {loss} \\\\"
                      .replace(",", "{,}"))
     lines += ["\\bottomrule", "\\end{tabular}"]
-    write(f"static_{model}.tex", [x for x in lines if x])
+    write(f"static_{model}_g{group}.tex", [x for x in lines if x])
+    return True
+
+
+#: Budgets of the ladder table, largest first: names of uniform plans or ``f<per cent>``.
+LADDER_BUDGETS = ["C8R8", "f40", "f33", "C4R8", "C4R4", "f22", "f19", "C2R8", "f16", "C2R4"]
+
+
+def table_ladders(model: str, group: int) -> bool:
+    """Loss of the three ladders at the same byte budgets, in units of 1e-3 nats."""
+    f = RESULTS / f"static_quality_{model}_g{group}.csv"
+    if not f.exists():
+        return False
+    d = pd.read_csv(f)
+    d = d[d.dnll.notna()].set_index("config")
+    full = d.loc["bf16", "bytes_per_token"]
+    kinds = [("flat-ladder", "none"), ("nopool-ladder", "one by one"), ("ladder", "pooled")]
+    lines = ["% written by experiments/make_tables.py from " + f.name,
+             "\\begin{tabular}{@{}rrrr@{}}", "\\toprule",
+             "Budget & \\multicolumn{3}{c}{$\\Delta$NLL ($10^{-3}$ nats), sensitivities used} \\\\",
+             "\\cmidrule(l){2-4}",
+             "(bytes) & " + " & ".join(label for _, label in kinds) + " \\\\", "\\midrule"]
+    rows = 0
+    for budget in LADDER_BUDGETS:
+        names = [f"{kind}@{budget}" for kind, _ in kinds]
+        if not all(n in d.index for n in names):
+            continue
+        values = [1e3 * d.loc[n, "dnll"] for n in names]
+        best = min(values)
+        # Bold: the smallest value and every value within one standard error of it.
+        cells = []
+        for n, v in zip(names, values):
+            text = f"{v:.2f}".replace("-", "$-$")
+            cells.append(f"\\textbf{{{text}}}" if v - best <= 1e3 * d.loc[n, "dnll_se"] else text)
+        share = 100 * d.loc[names[-1], "bytes_per_token"] / full
+        lines.append(f"{share:.0f}\\% & " + " & ".join(cells) + " \\\\")
+        rows += 1
+    if not rows:
+        return False
+    lines += ["\\bottomrule", "\\end{tabular}"]
+    write(f"ladders_{model}_g{group}.tex", lines)
     return True
 
 
@@ -157,6 +200,37 @@ def table_serving_depths(model: str, low_tag: str = "_low0.2") -> bool:
     return True
 
 
+def _longbench_differences(model: str, group: int) -> dict[str, tuple[float, float]]:
+    """Score of every configuration minus the exact cache, paired over the samples.
+
+    Returns ``{config: (mean difference, standard error)}`` in score points,
+    from the predictions file (one line per sample and configuration); empty if
+    the file is not there.  The same samples are answered with every cache
+    format, so the difference of two formats is known far better than either
+    mean: a mean over 300 answers scored between 0 and 100 has a standard
+    error of about two points.
+    """
+    f = RESULTS / f"longbench_{model}_g{group}_preds.jsonl"
+    if not f.exists():
+        return {}
+    scores: dict[str, dict[tuple[str, int], float]] = {}
+    for line in f.read_text().splitlines()[1:]:  # the first line holds the settings
+        try:
+            r = json.loads(line)
+        except json.JSONDecodeError:  # a line cut off when a job was stopped
+            continue
+        scores.setdefault(r["config"], {})[(r["task"], r["index"])] = 100.0 * r["score"]
+    base = scores.get("bf16", {})
+    out = {}
+    for config, values in scores.items():
+        common = sorted(set(values) & set(base))
+        if config == "bf16" or len(common) < 2:
+            continue
+        d = pd.Series([values[k] - base[k] for k in common])
+        out[config] = (d.mean(), d.std(ddof=1) / len(d) ** 0.5)
+    return out
+
+
 def table_longbench(model: str, group: int) -> bool:
     f = RESULTS / f"longbench_{model}_g{group}.csv"
     if not f.exists():
@@ -167,15 +241,24 @@ def table_longbench(model: str, group: int) -> bool:
     score = d.groupby(["config", "bucket"]).score.mean().unstack()
     size = d.groupby("config").bytes_per_token.first()
     full = size.get("bf16", size.max())
+    paired = _longbench_differences(model, group)
     lines = ["% written by experiments/make_tables.py from " + f.name,
-             "\\begin{tabular}{@{}lr" + "r" * (len(buckets) + 1) + "@{}}", "\\toprule",
-             "Cache format & ratio & " + " & ".join(buckets) + " & mean \\\\", "\\midrule"]
+             "\\begin{tabular}{@{}lr" + "r" * (len(buckets) + 1) + ("r" if paired else "") + "@{}}", "\\toprule",
+             "Cache format & ratio & " + " & ".join(buckets) + " & mean"
+             + (" & vs.\\ exact" if paired else "") + " \\\\", "\\midrule"]
     for config, label, _ in STATIC_ROWS:
         if config not in score.index:
             continue
         values = [score.loc[config, b] for b in buckets]
         cells = " & ".join(f"{v:.1f}" for v in values)
-        lines.append(f"{label} & {full / size[config]:.2f}$\\times$ & {cells} & {sum(values) / len(values):.1f} \\\\")
+        row = f"{label} & {full / size[config]:.2f}$\\times$ & {cells} & {sum(values) / len(values):.1f}"
+        if paired:
+            if config in paired:
+                mean, se = paired[config]
+                row += f" & {mean:+.1f} $\\pm$ {se:.1f}".replace("+", "$+$").replace("-", "$-$")
+            else:
+                row += " & --"
+        lines.append(row + " \\\\")
     lines += ["\\bottomrule", "\\end{tabular}"]
     write(f"longbench_{model}.tex", lines)
     return True
@@ -196,6 +279,7 @@ def main() -> None:
     jobs = {}
     for model, group in _tags(r"static_quality_((?:(?!_g\d).)+)_g(\d+)\.csv"):
         jobs[f"static_{model}_g{group}"] = lambda m=model, g=int(group): table_static(m, g)
+        jobs[f"ladders_{model}_g{group}"] = lambda m=model, g=int(group): table_ladders(m, g)
     for model, trace in _tags(r"serving_(.+)_(dips|walk|tight|constant)\.csv"):
         jobs[f"serving_{model}_{trace}"] = lambda m=model, t=trace: table_serving(m, t)
     for model, trace, tag in _tags(r"serving_(.+)_(dips)(_low[0-9.]+)\.csv"):

@@ -12,6 +12,7 @@ from mlakv.policy.plan import (
     Plan,
     SensitivityTable,
     allocation_table,
+    chi_square_quantile,
     demotion_ladder,
     ladder_profile,
     optimal_static_plan,
@@ -206,6 +207,17 @@ def test_random_effects_model():
     assert tau2 == 0.0 and mu == pytest.approx(0.0, abs=1e-6)
     # Without error information the plain moments are returned.
     assert random_effects([1.0, 3.0], [0.0, 0.0]) == (2.0, 2.0)
+    # Cochran's test: a spread the errors could well have produced is not a difference ...
+    x, var = [0.0, 1.0, 2.2, 0.9, 1.4, 0.2], [0.5] * 6
+    assert random_effects(x, var)[1] > 0.0  # (the moment estimate alone says "some")
+    assert random_effects(x, var, level=0.01)[1] == 0.0
+    # ... a spread far beyond the errors is, and then the estimate is the same as without the test.
+    x = [0.0, 5.0, 11.0, 4.5, 7.0, 1.0]
+    assert random_effects(x, var, level=0.01) == random_effects(x, var)
+    # Quantiles of the chi-square distribution (exact values: 45.642, 11.070, 37.566).
+    assert chi_square_quantile(26, 0.01) == pytest.approx(45.642, rel=2e-3)
+    assert chi_square_quantile(5, 0.05) == pytest.approx(11.070, rel=3e-3)
+    assert chi_square_quantile(20, 0.01) == pytest.approx(37.566, rel=2e-3)
 
 
 def test_pooling_removes_the_winners_curse():
