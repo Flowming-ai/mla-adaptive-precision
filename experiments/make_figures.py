@@ -452,19 +452,20 @@ def fig_serving(model: str, trace: str) -> bool:
     budget = one.sort_values("clock")
     ax.step(budget.clock / service, budget.budget / 2**30, where="post", color=BLACK, linewidth=0.8,
             linestyle=(0, (3, 1.5)), label="budget")
-    for policy in ("bf16", "static-C4R4", "adaptive@C4R4"):
+    # Short labels: the legend of this panel has to fit above the curves.
+    for policy, label in (("bf16", "exact"), ("static-C4R4", "static 4/4"), ("adaptive@C4R4", "adaptive (ours)")):
         sub = one[one.policy == policy].sort_values("clock")
         if sub.empty:
             continue
-        label, colour, _, _ = POLICY_STYLE[policy]
+        colour = POLICY_STYLE[policy][1]
         ax.plot(sub.clock / service, sub.bytes_used / 2**30, color=GREY if policy == "bf16" else colour,
                 linewidth=0.8, label=label)
     ax.set_xlim(0, min(float(one.clock.max()) / service, 20))
     ax.set_xlabel("time (service times of a full batch)")
     ax.set_ylabel("cache memory (GiB)")
-    ax.legend(loc="upper center", bbox_to_anchor=(0.5, 1.0), ncol=2, handlelength=1.6, labelspacing=0.2,
-              columnspacing=1.0, borderaxespad=0.1)
-    ax.set_ylim(0, 1.6 * float(one.budget.max()) / 2**30)  # head room for the legend
+    ax.legend(loc="upper right", ncol=2, handlelength=1.4, labelspacing=0.2, columnspacing=0.9,
+              borderaxespad=0.1, fontsize=6.0)
+    ax.set_ylim(0, 1.45 * float(one.budget.max()) / 2**30)  # head room for the legend
     panel(ax, "a", f"Memory and budget, seed {seed}")
 
     # (b) tail latency against quality, mean and spread over seeds
