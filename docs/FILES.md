@@ -15,7 +15,8 @@ written for this project. Files copied from elsewhere are only in
 | `docs/` | `DESIGN.md` (why it is built this way), `THIRD_PARTY.md` (external sources and what was changed), `NOVELTY.md` (comparison with the closest work), `REPRODUCE.md` (commands and hardware), `FILES.md` (this file), `zh/` (Chinese project notes). |
 | `results/` | Raw CSV files of every experiment, each with an `_env.json` describing hardware, library versions and the git commit. |
 | `figures/` | Figures generated from `results/` by `experiments/make_figures.py`. |
-| `models/`, `data/` | Created by `scripts/download.py`; not part of the repository. |
+| `paper/` | LaTeX source of the report in the course template (`main.tex`, `refs.bib`, `IEEEtran.cls`). |
+| `models/`, `data/` | Created by `scripts/download.py`, `scripts/prepare_data.py` and `scripts/train_small.py`; not part of the repository. |
 
 ## `src/mlakv/` - the package
 
@@ -28,8 +29,8 @@ written for this project. Files copied from elsewhere are only in
 | `model/layers.py` | `RMSNorm`, `MLP`, `MoE` (router, stacked experts, grouped and dense execution). |
 | `model/mla.py` | `MLAAttention`: projections, absorbed queries, output map, the decompressed oracle path; `latent_attention`, the PyTorch definition of a latent-cache read. |
 | `model/transformer.py` | `MLATransformer`: teacher-forced forward (exact or with per-layer read specifications), incremental `step` against a cache backend; the `LatentCacheBackend` interface. |
-| `model/loader.py` | Loads released checkpoints (reference parameter names) into our modules; saves checkpoints. |
-| `model/train.py` | Training forward with gradients, used for the small model. |
+| `model/loader.py` | Loads released checkpoints (reference parameter names) into our modules; saves checkpoints. `map_reference_name` is the single place where reference names are translated. |
+| `model/train.py` | Training forward with gradients, used for the small model; loss and backward pass with a chunked output layer (the vocabulary has 100,000 entries). |
 
 ### Storage formats (`quant/`)
 
@@ -52,6 +53,7 @@ written for this project. Files copied from elsewhere are only in
 |---|---|
 | `kernels/decode.py` | Decode-attention kernel specialised per (content bits, RoPE bits), merge kernel, append kernel. |
 | `kernels/convert.py` | In-place encode (bfloat16 -> codes + scales) and truncate (codes -> fewer bits) kernels. |
+| `kernels/warmup.py` | Compiles every kernel variant once (all 16 precision pairs and the conversions) so that no timed run contains a compilation. |
 | `kernels/__init__.py` | Pins the Triton floating-point contraction setting the kernels were validated with. |
 
 ### Deciding precision (`calib/`, `policy/`)
@@ -59,7 +61,7 @@ written for this project. Files copied from elsewhere are only in
 | File | Purpose |
 |---|---|
 | `calib/sensitivity.py` | Measures the loss increase per (layer, path, bits); additivity check; converts plans into read specifications. |
-| `policy/plan.py` | `Plan`, `CacheGeometry`, `SensitivityTable`; exact static allocation; the demotion ladder. |
+| `policy/plan.py` | `Plan`, `CacheGeometry`, `SensitivityTable` (with the conservative table used by the allocators); exact static allocation; the demotion ladder. |
 | `policy/controller.py` | `PrecisionController`: ageing, pressure response, hysteresis; also implements all static policies. |
 
 ### Serving (`serve/`)
@@ -81,33 +83,42 @@ written for this project. Files copied from elsewhere are only in
 | `data/longbench.py` | LongBench-E loading, prompts, truncation, English metrics. |
 | `bench/kernel_latency.py` | Builds caches of a given size and precision and times the read. |
 | `utils/env.py` | Records GPU, driver, library versions and git commit. |
-| `utils/run.py` | Model loading, result writing, the random smoke-test model. |
+| `utils/run.py` | Model loading, result writing (`MLAKV_RESULTS` redirects the output directory), the random smoke-test model. |
+| `utils/reference.py` | Imports the unmodified reference implementation from `third_party/deepseek_v2` and loads a released checkpoint into it; used by the tests and by `experiments/reference_check.py` only. |
 
 ## `experiments/` - one script per result
 
 | Script | Produces |
 |---|---|
+| `reference_check.py` | `results/reference_check_<model>.csv`: logits and losses of the released checkpoint in our implementation versus the reference implementation, on real text. |
 | `kernel_latency.py` | `results/kernel_latency_<gpu>_g<G>.csv`: read latency versus context, batch and precision. |
 | `conversion_cost.py` | `results/conversion_cost_<gpu>.csv`: cost of every demotion, kernel and host part. |
 | `e2e_decode.py` | `results/e2e_decode_<model>_<gpu>.csv`: full decode-step latency and the share of the cache read. |
 | `calibrate.py` | `results/sensitivity_*.json`, `ladder_*.csv`, `additivity_*.csv`. |
 | `static_quality.py` | `results/static_quality_*.csv`: perplexity of every fixed configuration on WikiText-103 test. |
-| `longbench_eval.py` | `results/longbench_*.csv` and predictions. |
-| `serving.py` | `results/serving_*.csv`, timelines and per-token data: the dynamic experiment. |
+| `longbench_eval.py` | `results/longbench_*.csv` and predictions; continues an interrupted run. |
+| `serving.py` | `results/serving_*.csv`, timelines and per-token data: the dynamic experiment; saves after every run and continues an interrupted experiment. |
 | `make_figures.py` | All figures and tables of the report from the files above. |
 
 ## `scripts/`
 
 | Script | Purpose |
 |---|---|
-| `download.py` | Fetches a checkpoint at its pinned revision and the datasets. |
+| `download.py` | Fetches a checkpoint at its pinned revision with `curl` and verifies the SHA-256 of every large file (standard library only). |
+| `check_checkpoint.py` | Compares the tensor names and shapes of a downloaded checkpoint with the model definition from the safetensors headers alone (no weights are loaded, no GPU). |
+| `prepare_data.py` | Downloads WikiText-103 and LongBench and writes the tokenised WikiText splits to `data/cache/`, so that the experiments run without network access. |
 | `train_small.py` | Trains the small MLA model on WikiText-103. |
+| `slurm/common.sh` | Shared part of the pipelines: environment, `stage` (own log, exit code recorded, marker when finished), `need` (skip a stage whose input is missing), `finish` (summary, optional further pass over unfinished stages). |
+| `slurm/main.sh` | Main pipeline on DeepSeek-V2-Lite: tests, reference check, calibration, static quality, serving under four budget traces. |
+| `slurm/side.sh` | Second pipeline: kernel and conversion benchmarks, full decode step, LongBench with the chat model, training and evaluation of the small model. |
+| `slurm/smoke.sh` | Every script once with tiny settings; output in `results/smoke/`. |
+| `slurm/submit_wrapper.sh` | Slurm entry point (resources, account); starts a pipeline only if it was released with a `READY_<pipeline>` file. |
 
 ## `tests/` (run with `make test`)
 
 | File | What it establishes |
 |---|---|
-| `conftest.py` | Builds the reference model and ours with identical weights. |
+| `conftest.py` | Builds the reference model and ours with identical weights (the reference files are imported through `mlakv/utils/reference.py`). |
 | `test_model_equivalence.py` | Our model equals the Hugging Face reference; latent path equals decompressed path. |
 | `test_codecs.py` | Error bounds, the nesting property, packing layout, baseline quantisers, byte accounting. |
 | `test_reference_cache.py` | Incremental decode equals the full forward; demoted decode equals the simulation. |
