@@ -150,7 +150,7 @@ finish() {  # summary; another pass over the unfinished stages if one is request
         echo "=== another job is working on this pipeline; this one ends here"
         exit 0
     fi
-    if [ "$PASS" -ge "${MAX_PASSES:-3}" ]; then
+    if [ "$PASS" -ge "${MAX_PASSES:-6}" ]; then
         exit 1
     fi
     local wait_min=${RETRY_WAIT_MIN:-60} i
@@ -158,7 +158,7 @@ finish() {  # summary; another pass over the unfinished stages if one is request
     for i in $(seq 1 $((wait_min * 2))); do
         if [ -e "$ROOT/RETRY_$PIPELINE" ]; then
             rm -f "$ROOT/RETRY_$PIPELINE"
-            export PIPELINE PASS=$((PASS + 1))
+            export PIPELINE PASS=$((PASS + 1)) WALK=1
             exec bash "$ROOT/repo/scripts/slurm/$PIPELINE.sh"
         fi
         sleep 30

@@ -3,7 +3,10 @@
 Calibration text comes from the WikiText-103 *training* split; nothing from the
 test split is touched here.  Outputs (under ``results/``):
 
-* ``sensitivity_<model>_g<G>.json``   loss increase per (layer, path, bits)
+* ``sensitivity_<model>_g<G>.json``   loss increase per (layer, path, bits) and per
+  level (path, bits: all layers at once), each against a null read
+* ``estimates_<model>_g<G>.csv``      the measured entries next to the pooled
+  estimates the allocators use
 * ``additivity_<model>_g<G>.csv``     predicted vs measured loss of mixed plans
 * ``ladder_<model>_g<G>.csv``         the demotion ladder derived from the table
 
@@ -18,7 +21,14 @@ import argparse
 
 from mlakv.calib.sensitivity import check_additivity, measure_sensitivity, random_plans
 from mlakv.data.text import token_windows, tokenized_articles
-from mlakv.policy.plan import demotion_ladder, ladder_profile, optimal_static_plan, plan_after
+from mlakv.policy.plan import (
+    ESTIMATORS,
+    allocation_table,
+    demotion_ladder,
+    ladder_profile,
+    optimal_static_plan,
+    plan_after,
+)
 from mlakv.utils.run import RESULTS, geometry_of, load_model, model_tag, write_rows
 
 
@@ -33,7 +43,8 @@ def main() -> None:
     ap.add_argument("--recent-pages", type=int, default=2)
     ap.add_argument("--sink-pages", type=int, default=1)
     ap.add_argument("--page-size", type=int, default=64)
-    ap.add_argument("--z", type=float, default=2.0, help="confidence multiplier for the allocators")
+    ap.add_argument("--estimator", default="pooled", choices=ESTIMATORS,
+                    help="how the allocators read the table (for the ladder and the plans checked here)")
     ap.add_argument("--additivity-plans", type=int, default=24)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--tag", default="", help="appended to the names of the output files")
@@ -58,8 +69,21 @@ def main() -> None:
     tag = f"{model_tag(args.model)}_g{geometry.content_group}{args.tag}"
     table.save(RESULTS / f"sensitivity_{tag}.json")
 
+    # What was measured and what the allocators make of it, entry by entry.
+    used = allocation_table(table, args.estimator)
+    rows = [{"layer": layer, "path": path, "bits": bits, "measured": value,
+             "stderr": table.stderr.get((layer, path, bits)), "estimate": used.delta[(layer, path, bits)],
+             "level_per_layer": table.level[(path, bits)] / table.num_layers if table.level else None}
+            for (layer, path, bits), value in sorted(table.delta.items())]
+    write_rows(RESULTS / f"estimates_{tag}.csv", rows, {**vars(args), "groups": used.meta.get("groups")})
+    null = table.meta["null_read"]["all"]
+    print(f"null read of all layers against the plain exact run: {null[0]:+.5f} +- {null[1]:.5f} nats")
+    for name, g in (used.meta.get("groups") or {}).items():
+        print(f"  {name}: level {g['level']:+.5f}  sum of entries {g['sum_of_entries']:+.5f}  "
+              f"between-layer sd {g['tau']:.5f}")
+
     # Ladder and its predicted profile.
-    ladder = demotion_ladder(table, geometry, z=args.z)
+    ladder = demotion_ladder(table, geometry, estimator=args.estimator)
     profile = ladder_profile(ladder, cfg.num_hidden_layers, geometry)
     rows = [{"rung": 0, "bytes_per_token": profile[0][1], "predicted_dnll": 0.0}]
     for step, (k, size, loss) in zip(ladder, profile[1:]):
@@ -74,7 +98,7 @@ def main() -> None:
     plans = random_plans(cfg.num_hidden_layers, args.additivity_plans, seed=args.seed)
     kinds = ["random"] * len(plans)
     for fraction in (0.6, 0.45, 0.3, 0.22, 0.16):
-        plans.append(optimal_static_plan(table, geometry, fraction * full, z=args.z))
+        plans.append(optimal_static_plan(table, geometry, fraction * full, estimator=args.estimator))
         kinds.append(f"optimum@{fraction}")
     for k in range(len(ladder) // 6, len(ladder) + 1, max(1, len(ladder) // 6)):
         plans.append(plan_after(ladder, cfg.num_hidden_layers, k))

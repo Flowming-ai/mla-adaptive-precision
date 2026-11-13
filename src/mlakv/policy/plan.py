@@ -10,12 +10,34 @@ Vocabulary
     outside the protected window are stored.
 *sensitivity table*
     For every item and every bit width below 16 the measured increase of the
-    loss (nats per token) when *only that item* is stored at that width; filled
-    by :mod:`mlakv.calib.sensitivity`.
+    loss (nats per token) when *only that item* is stored at that width, and
+    for every path and width the increase when *all layers* are stored at that
+    width (a *level*); filled by :mod:`mlakv.calib.sensitivity`.
 
 The allocators assume that the loss increases of different items add up.  That
 is a first-order approximation; :func:`mlakv.calib.sensitivity.check_additivity`
 measures how well it holds, and the report states the result.
+
+From measurements to the numbers the allocators use
+---------------------------------------------------
+Most single-item measurements are smaller than their own error.  Two things
+follow.  The smallest of ``L`` noisy numbers is too small on average, so an
+allocator that trusts every entry picks, of all layers, the ones whose errors
+happened to be negative (the "winner's curse"), and its plans come out worse
+than plans that ignore the table.  And a sum of ``L`` single-item entries
+carries ``L`` errors, whereas one run with all layers lowered carries one.
+
+:meth:`SensitivityTable.pooled` therefore estimates every group of entries (one
+path, one width, all layers) as a whole: the mean of the group is the jointly
+measured level divided by ``L``, and a layer departs from that mean only as far
+as the data show that layers differ (the factor of a random-effects model,
+``tau^2 / (tau^2 + s_l^2)`` with the between-layer variance ``tau^2`` and the
+error variance ``s_l^2`` of the entry).  A group in which no difference between
+layers is detectable becomes flat, and the ladder then lowers its layers in
+their natural order; a group with real differences keeps them.  A layer that
+stands clearly apart from its group (one layer of the small model costs sixty
+times the group's typical value) is not part of the fit and stays what it was
+measured to be.
 
 Allocators
 ----------
@@ -131,12 +153,18 @@ class SensitivityTable:
     ``delta[(layer, path, bits)]`` is defined for ``bits`` in {8, 4, 2}; 16 bits
     costs nothing by definition.  ``stderr`` holds the standard error of the
     paired per-token differences the mean was computed from.
+
+    ``level[(path, bits)]`` is the loss increase of storing that path at that
+    width in *all* layers at once, measured in one run (with ``level_stderr``).
+    It is optional: a table without levels is used as it is.
     """
 
     num_layers: int
     delta: dict[tuple[int, str, int], float] = field(default_factory=dict)
     stderr: dict[tuple[int, str, int], float] = field(default_factory=dict)
     meta: dict = field(default_factory=dict)
+    level: dict[tuple[str, int], float] = field(default_factory=dict)
+    level_stderr: dict[tuple[str, int], float] = field(default_factory=dict)
 
     def loss(self, layer: int, path: str, bits: int) -> float:
         return 0.0 if bits == 16 else self.delta[(layer, path, bits)]
@@ -152,7 +180,7 @@ class SensitivityTable:
         out slightly negative or out of order; the allocators need a loss that
         is non-negative and non-decreasing as bits are removed.
         """
-        out = SensitivityTable(self.num_layers, {}, dict(self.stderr), dict(self.meta))
+        out = self._copy()
         for layer in range(self.num_layers):
             for path in PATHS:
                 running = 0.0
@@ -161,18 +189,86 @@ class SensitivityTable:
                     out.delta[(layer, path, bits)] = running
         return out
 
+    def _copy(self) -> SensitivityTable:
+        return SensitivityTable(self.num_layers, dict(self.delta), dict(self.stderr), dict(self.meta),
+                                dict(self.level), dict(self.level_stderr))
+
+    def pooled(self) -> SensitivityTable:
+        """The estimates the allocators use (see the module docstring).
+
+        For every path and width, with the measured entries ``x_l`` and their
+        standard errors ``s_l`` over the layers ``l``:
+
+        1. fit the random-effects model ``x_l = mu + u_l + e_l`` with
+           ``Var u_l = tau^2`` and ``Var e_l = s_l^2`` (:func:`random_effects`).
+           Entries further than ``LIMIT`` standard deviations
+           ``sqrt(s_l^2 + tau^2)`` from ``mu`` are set apart and the model is
+           fitted again without them, until none is left: the normal model has
+           no place for a single layer far from all others, and with it such a
+           layer would either be pulled into the group or, if it was measured
+           precisely, keep the others from being pooled;
+        2. shrink every entry of the fit towards the mean,
+           ``mu + tau^2 / (tau^2 + s_l^2) * (x_l - mu)``; the entries set apart
+           stay as measured;
+        3. if the level of the group was measured, move the group so that its
+           mean is ``max(level, 0) / L``: the level is one measurement of the
+           whole group and carries one error where the sum of the entries
+           carries ``L``.
+
+        Finally the estimates are made non-negative and non-decreasing as bits
+        are removed.  ``meta["groups"]`` records ``mu``, ``tau`` and the level
+        of every group.  Entries without a standard error are taken as exact.
+        """
+        out = self._copy()
+        L = self.num_layers
+        groups = {}
+        for path in PATHS:
+            for bits in (8, 4, 2):
+                keys = [(layer, path, bits) for layer in range(L)]
+                x = [self.delta[k] for k in keys]
+                var = []
+                for k in keys:
+                    se = self.stderr.get(k, 0.0)
+                    var.append(0.0 if se is None or math.isnan(se) else se * se)
+                apart: set[int] = set()  # layers that are not described by the group
+                while True:
+                    inside = [i for i in range(L) if i not in apart]
+                    mu, tau2 = random_effects([x[i] for i in inside], [var[i] for i in inside])
+                    far = {i for i in inside
+                           if var[i] > 0.0 and abs(x[i] - mu) > LIMIT * math.sqrt(var[i] + tau2)}
+                    if not far or len(apart) + len(far) > L // 2:  # (a "group" must stay a majority)
+                        break
+                    apart |= far
+                # Weight of the entry itself; an entry without error is trusted completely.
+                keep = [1.0 if (v == 0.0 or i in apart) else tau2 / (tau2 + v) for i, v in enumerate(var)]
+                estimate = [xi if b == 1.0 else mu + b * (xi - mu) for xi, b in zip(x, keep)]
+                level = self.level.get((path, bits))
+                if level is not None:
+                    shift = max(level, 0.0) / L - sum(estimate) / L
+                    estimate = [e + shift for e in estimate]
+                for k, e in zip(keys, estimate):
+                    out.delta[k] = e
+                groups[f"{path}{bits}"] = {"mean": mu, "tau": math.sqrt(tau2), "level": level,
+                                           "sum_of_entries": sum(x), "apart": sorted(apart)}
+        out = out.monotone()
+        out.meta["estimator"] = "pooled"
+        out.meta["groups"] = groups
+        return out
+
     def conservative(self, z: float = 2.0) -> SensitivityTable:
         """Upper confidence bound ``max(delta, 0) + z * stderr``, made monotone in the bits.
 
-        The allocators use this table instead of the raw means.  Many entries,
-        the 8-bit ones in particular, are indistinguishable from zero; with raw
-        means such an item would be lowered "for free" all the way down as soon
-        as its noisy 2-bit estimate happened to be non-positive.  Charging every
-        entry its uncertainty makes a demotion that was not shown to be harmless
-        cost something, and it orders equally uncertain steps by the bytes they
-        save.  Reported loss predictions still use the raw means.
+        An alternative to :meth:`pooled` that treats every entry on its own
+        (``estimator="ucb"`` of the allocators; kept as an ablation).  Many
+        entries, the 8-bit ones in particular, are indistinguishable from zero;
+        with raw means such an item would be lowered "for free" all the way
+        down as soon as its noisy 2-bit estimate happened to be non-positive.
+        Charging every entry its uncertainty makes a demotion that was not
+        shown to be harmless cost something.  It does not remove the selection
+        effect: of many equally uncertain entries the allocator still prefers
+        those whose errors were negative.
         """
-        out = SensitivityTable(self.num_layers, {}, dict(self.stderr), dict(self.meta))
+        out = self._copy()
         for layer in range(self.num_layers):
             for path in PATHS:
                 running = 0.0
@@ -190,12 +286,17 @@ class SensitivityTable:
             {"layer": l, "path": p, "bits": b, "delta": d, "stderr": self.stderr.get((l, p, b))}
             for (l, p, b), d in sorted(self.delta.items())
         ]
+        levels = [
+            {"path": p, "bits": b, "delta": d, "stderr": self.level_stderr.get((p, b))}
+            for (p, b), d in sorted(self.level.items())
+        ]
         # Written under a temporary name and renamed: a second job of the same
         # pipeline may start reading the table the moment the file exists.
         path = Path(path)
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_text(
-            json.dumps({"num_layers": self.num_layers, "meta": self.meta, "rows": rows}, indent=1)
+            json.dumps({"num_layers": self.num_layers, "meta": self.meta, "levels": levels, "rows": rows},
+                       indent=1)
         )
         tmp.replace(path)
 
@@ -208,7 +309,63 @@ class SensitivityTable:
             table.delta[key] = row["delta"]
             if row.get("stderr") is not None:
                 table.stderr[key] = row["stderr"]
+        for row in raw.get("levels", []):
+            table.level[(row["path"], row["bits"])] = row["delta"]
+            if row.get("stderr") is not None:
+                table.level_stderr[(row["path"], row["bits"])] = row["stderr"]
         return table
+
+
+def random_effects(x: Sequence[float], var: Sequence[float]) -> tuple[float, float]:
+    """Mean ``mu`` and between-item variance ``tau^2`` of noisy measurements.
+
+    Model: ``x_i = mu + u_i + e_i`` with ``Var u_i = tau^2`` (real differences
+    between the items) and known ``Var e_i = var_i`` (measurement error).
+    ``tau^2`` is the moment estimate of DerSimonian and Laird (1986): with the
+    weights ``w_i = 1 / var_i`` and the weighted mean ``m``, the statistic
+    ``Q = sum w_i (x_i - m)^2`` has the expectation ``n - 1`` when the items do
+    not differ, and ``tau^2 = max(0, (Q - (n - 1)) / (sum w - sum w^2 / sum w))``.
+    ``mu`` is the mean with the weights ``1 / (var_i + tau^2)``.
+
+    Items without error information (``var_i == 0``) make the model
+    meaningless; then the plain mean and the plain variance are returned.
+    """
+    n = len(x)
+    if n < 2 or min(var) <= 0.0:
+        mean = sum(x) / n
+        return mean, (sum((xi - mean) ** 2 for xi in x) / (n - 1) if n > 1 else 0.0)
+    w = [1.0 / v for v in var]
+    sw = sum(w)
+    m = sum(wi * xi for wi, xi in zip(w, x)) / sw
+    q = sum(wi * (xi - m) ** 2 for wi, xi in zip(w, x))
+    tau2 = max(0.0, (q - (n - 1)) / (sw - sum(wi * wi for wi in w) / sw))
+    w = [1.0 / (v + tau2) for v in var]
+    return sum(wi * xi for wi, xi in zip(w, x)) / sum(w), tau2
+
+
+#: How the allocators turn a measured table into the numbers they optimise.
+ESTIMATORS = ("pooled", "ucb", "raw")
+
+#: Pooling sets an entry apart from its group when it is further than this many
+#: standard deviations (measurement error and spread of the group) from the mean.
+LIMIT = 3.0
+
+
+def allocation_table(table: SensitivityTable, estimator: str = "pooled") -> SensitivityTable:
+    """The table an allocator works with.
+
+    ``"pooled"``  :meth:`SensitivityTable.pooled` (the method of this project);
+    ``"ucb"``     every entry on its own, charged two standard errors
+                  (:meth:`SensitivityTable.conservative`; ablation);
+    ``"raw"``     the measured means, made monotone (for tables without errors).
+    """
+    if estimator == "pooled":
+        return table.pooled()
+    if estimator == "ucb":
+        return table.conservative(2.0)
+    if estimator == "raw":
+        return table.monotone()
+    raise ValueError(f"unknown estimator {estimator!r}; expected one of {ESTIMATORS}")
 
 
 # ----------------------------------------------------------------------
@@ -220,7 +377,7 @@ def optimal_static_plan(
     budget_bytes_per_token: float,
     allowed_bits: Sequence[int] = BITS,
     quantum: int = 2,
-    z: float = 0.0,
+    estimator: str = "pooled",
 ) -> Plan:
     """Plan with the smallest predicted loss whose size is within the budget.
 
@@ -228,12 +385,12 @@ def optimal_static_plan(
     are integers (bytes); ``quantum`` is a common divisor used to shrink the
     table of the dynamic programme (all sizes of the nested codecs are even).
 
-    ``z`` selects the table the loss is taken from: 0 uses the measured means,
-    a positive value their upper confidence bounds (:meth:`SensitivityTable.conservative`).
+    ``estimator`` selects how the measured table becomes the loss that is
+    minimised (:func:`allocation_table`).
 
     Raises ``ValueError`` if even the smallest plan exceeds the budget.
     """
-    table = table.conservative(z) if z > 0 else table.monotone()
+    table = allocation_table(table, estimator)
     items = [(layer, path) for layer in range(table.num_layers) for path in PATHS]
     choices = []
     for layer, path in items:
@@ -322,7 +479,7 @@ def demotion_ladder(
     geometry: CacheGeometry,
     allowed_bits: Sequence[int] = BITS,
     min_bits: dict[str, int] | None = None,
-    z: float = 0.0,
+    estimator: str = "pooled",
 ) -> list[Step]:
     """All demotion steps of all items, cheapest (loss per byte) first.
 
@@ -330,9 +487,13 @@ def demotion_ladder(
     because the item's size/loss curve is replaced by its lower convex hull,
     on which slopes increase.  ``min_bits`` optionally stops the ladder of a
     path at a floor, e.g. ``{"r": 4}`` never stores RoPE keys with 2 bits.
-    ``z`` as in :func:`optimal_static_plan`.
+    ``estimator`` as in :func:`optimal_static_plan`.
+
+    Steps of equal cost per byte keep the order in which they are generated
+    (layer by layer, content before RoPE key), so a group of entries that the
+    estimator has made equal is lowered from the first layer to the last.
     """
-    table = table.conservative(z) if z > 0 else table.monotone()
+    table = allocation_table(table, estimator)
     min_bits = min_bits or {}
     steps: list[Step] = []
     for layer in range(table.num_layers):

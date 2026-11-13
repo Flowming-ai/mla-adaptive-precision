@@ -20,7 +20,7 @@ import traceback
 from mlakv.data.text import token_windows, tokenized_articles
 from mlakv.eval.configs import build_configs
 from mlakv.eval.ppl import compare, window_losses
-from mlakv.policy.plan import SensitivityTable
+from mlakv.policy.plan import ESTIMATORS, SensitivityTable
 from mlakv.utils.run import (
     RESULTS,
     check_same_basis,
@@ -42,7 +42,8 @@ def main() -> None:
                     help="content coordinates per scale; 0 = one scale per token")
     ap.add_argument("--recent-pages", type=int, default=2)
     ap.add_argument("--sink-pages", type=int, default=1)
-    ap.add_argument("--z", type=float, default=2.0)
+    ap.add_argument("--estimator", default="pooled", choices=ESTIMATORS,
+                    help="how the layer-wise plans read the sensitivity table")
     ap.add_argument("--page-size", type=int, default=64)
     ap.add_argument("--configs", nargs="+", default=None)
     ap.add_argument("--tag", default="")
@@ -55,7 +56,7 @@ def main() -> None:
     check_same_basis(table, model)
     configs = build_configs(cfg.num_hidden_layers, geometry, table, recent_pages=args.recent_pages,
                             sink_pages=args.sink_pages, page_size=args.page_size,
-                            names=args.configs, z=args.z, bases=model.latent_basis,
+                            names=args.configs, estimator=args.estimator, bases=model.latent_basis,
                             gains=[b.self_attn.kv_a_layernorm.weight for b in model.layers])
     docs = tokenized_articles(tokenizer, args.split)
     windows = token_windows(docs, args.length, args.windows, cfg.bos_token_id)

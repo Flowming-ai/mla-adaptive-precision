@@ -76,6 +76,11 @@ def test_sensitivity_table_is_complete_and_sane(tiny_model, calibrated):
     table, _ = calibrated
     L = tiny_model.config.num_hidden_layers
     assert len(table.delta) == L * 2 * 3
+    assert set(table.level) == {(path, bits) for path in ("c", "r") for bits in (8, 4, 2)}
+    assert all(math.isfinite(v) for v in table.level.values())
+    # the null read changes no value: in float64 it does not move the loss
+    null = table.meta["null_read"]
+    assert abs(null["all"][0]) < 1e-9 and len(null["layers"]) == L
     assert all(math.isfinite(v) for v in table.delta.values())
     assert all(math.isfinite(v) and v >= 0 for v in table.stderr.values())
     # The model has random weights and the tokens are random, so the *sign* of a

@@ -51,6 +51,7 @@ from mlakv.eval.generate import ladder_for_plan
 from mlakv.kernels.warmup import warm_kernels
 from mlakv.policy.controller import ControllerConfig, PrecisionController
 from mlakv.policy.plan import (
+    ESTIMATORS,
     Plan,
     SensitivityTable,
     demotion_ladder,
@@ -65,6 +66,7 @@ from mlakv.utils.run import (
     RESULTS,
     check_same_basis,
     documents_for,
+    file_digest,
     geometry_of,
     load_model,
     model_tag,
@@ -88,11 +90,12 @@ def rung_for_bytes(ladder, num_layers, geometry, target_bytes: float) -> int:
 
 
 def build_policy(name: str, cache, geometry, table, num_layers: int, base: ControllerConfig,
-                 z: float = 2.0):
+                 estimator: str = "pooled"):
     """Return a controller implementing the policy ``name`` (see the module docstring).
 
-    ``z`` is the confidence multiplier of the sensitivity table used wherever a
-    policy needs sensitivities (static optimum, calibrated ladder).
+    ``estimator`` selects how the sensitivity table is read wherever a policy
+    needs sensitivities (static optimum, calibrated ladder); see
+    :func:`mlakv.policy.plan.allocation_table`.
     """
     def cfg(**kw):
         return ControllerConfig(**{**base.__dict__, **kw})
@@ -106,15 +109,15 @@ def build_policy(name: str, cache, geometry, table, num_layers: int, base: Contr
         return PrecisionController(cache, ladder, geometry, cfg(adaptive=False), start_level=len(ladder))
     target = Plan.uniform(num_layers, *parse_bits(ref)).bytes_per_token(geometry)
     if kind == "static-opt":
-        ladder = ladder_for_plan(optimal_static_plan(table, geometry, target, z=z), geometry)
+        ladder = ladder_for_plan(optimal_static_plan(table, geometry, target, estimator=estimator), geometry)
         return PrecisionController(cache, ladder, geometry, cfg(adaptive=False), start_level=len(ladder))
     if kind == "static-ladder":
         ladder = ladder_for_plan(
-            ladder_plan_for_budget(demotion_ladder(table, geometry, z=z), num_layers, geometry, target), geometry)
+            ladder_plan_for_budget(demotion_ladder(table, geometry, estimator=estimator), num_layers, geometry, target), geometry)
         return PrecisionController(cache, ladder, geometry, cfg(adaptive=False), start_level=len(ladder))
     ladders = {
-        "adaptive": lambda: demotion_ladder(table, geometry, z=z),
-        "adaptive-nohyst": lambda: demotion_ladder(table, geometry, z=z),
+        "adaptive": lambda: demotion_ladder(table, geometry, estimator=estimator),
+        "adaptive-nohyst": lambda: demotion_ladder(table, geometry, estimator=estimator),
         "adaptive-flat": lambda: uniform_ladder(num_layers, geometry),
         "adaptive-joint": lambda: uniform_ladder(num_layers, geometry, joint_paths=True),
     }
@@ -172,7 +175,8 @@ def main() -> None:
                     help="content coordinates per scale; 0 = one scale per token (folded kernel)")
     ap.add_argument("--recent-pages", type=int, default=2)
     ap.add_argument("--sink-pages", type=int, default=1)
-    ap.add_argument("--z", type=float, default=2.0)
+    ap.add_argument("--estimator", default="pooled", choices=ESTIMATORS,
+                    help="how the policies read the sensitivity table")
     ap.add_argument("--page-size", type=int, default=64)
     ap.add_argument("--split-pages", type=int, default=8)
     ap.add_argument("--admission", default="prompt", choices=["prompt", "reserve"])
@@ -200,10 +204,15 @@ def main() -> None:
     geometry = geometry_of(cfg, args.content_group)
     table = SensitivityTable.load(args.sensitivity) if args.sensitivity else None
     check_same_basis(table, model)
-    storage = {"latent_basis": model.latent_basis_meta, "codes": "tread" if geometry.tread else "rise"}
+    # What the saved runs must also share with this one: the basis and the
+    # rounding rule of the cache, and the sensitivity table itself (its file
+    # name does not change when it is measured again).
+    storage = {"latent_basis": model.latent_basis_meta, "codes": "tread" if geometry.tread else "rise",
+               "sensitivity_table": file_digest(args.sensitivity) if args.sensitivity else None}
     if {k: state["settings"].get(k) for k in storage} != storage:
         if state["tokens"]:
-            print("the saved runs used another latent basis or rounding rule: starting again", flush=True)
+            print("the saved runs used another latent basis, rounding rule or sensitivity table: "
+                  "starting again", flush=True)
         state = {"settings": settings, "service": None, "rows": {}, "timeline": {}, "tokens": {}}
     state["settings"].update(storage)
     docs = documents_for(model, tokenizer, "test")
@@ -226,7 +235,7 @@ def main() -> None:
 
     def serve(policy: str, requests, trace, limit=None):
         cache = new_cache()
-        controller = build_policy(policy, cache, geometry, table, cfg.num_hidden_layers, base, args.z)
+        controller = build_policy(policy, cache, geometry, table, cfg.num_hidden_layers, base, args.estimator)
         engine = ServingEngine(model, cache, controller, max_batch=args.max_batch,
                                prefill_chunk=args.prefill_chunk, budget_trace=trace,
                                admission=args.admission)

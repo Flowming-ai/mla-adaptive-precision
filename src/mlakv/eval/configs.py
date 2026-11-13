@@ -14,10 +14,23 @@ Families
     protection.  ``C8R16`` occupies the same bytes as an FP8-content /
     bfloat16-RoPE cache.
 
+``null-read``
+    The exact cache read through the path of a quantised one (two versions of
+    every token with the same values).  Nothing is quantised; the row shows
+    how far the loss moves when only the order of the float32 sums changes,
+    i.e. the resolution of every other row.
+
 ``opt@<name>`` / ``ladder@<name>``  (ours, layer-wise)
     Static dynamic-programming optimum, respectively the demotion-ladder plan,
     at the byte budget of the uniform configuration ``<name>``; they need a
-    sensitivity table.
+    sensitivity table.  ``ladder@f<nn>`` is the ladder plan at ``nn`` per cent
+    of the bytes of the exact cache (budgets between the uniform ones).
+
+``flat-ladder@...`` / ``joint-ladder@...`` / ``nopool-ladder@...``  (ablations)
+    The ladder without sensitivities (all layers of a path together), the same
+    with both paths of a layer always lowered together, and the calibrated
+    ladder built from the single-item entries one by one (each charged two
+    standard errors) instead of the pooled estimates.
 
 ``snapmla``  (baseline)
     The cache format of SnapMLA: content latent as per-token scaled FP8
@@ -70,9 +83,13 @@ from mlakv.policy.plan import (
     uniform_ladder,
 )
 from mlakv.quant.codecs import BF16, FP8, AffineInt, InBasis
-from mlakv.quant.readspec import StaticReadSpec
+from mlakv.quant.readspec import StaticReadSpec, null_read_spec
 
 UNIFORM = [(8, 16), (8, 8), (4, 8), (4, 4), (2, 8), (2, 4), (2, 2)]
+
+#: Budgets between the uniform configurations at which the ladders are also
+#: evaluated, in per cent of the bytes of the exact cache.
+BETWEEN = (40, 33, 22, 19, 16)
 
 
 @dataclass
@@ -144,7 +161,7 @@ def build_configs(
     sink_pages: int = 1,
     page_size: int = 64,
     names: Sequence[str] | None = None,
-    z: float = 2.0,
+    estimator: str = "pooled",
     bases: Sequence | None = None,
     gains: Sequence[torch.Tensor] | None = None,
     seed: int = 0,
@@ -159,8 +176,8 @@ def build_configs(
 
     ``recent_pages`` / ``sink_pages`` define the protected window of our cache
     (default: the page being written, the two pages before it and the first
-    page of the sequence stay exact).  ``z`` is the confidence multiplier of the
-    sensitivity table used by the layer-wise plans.
+    page of the sequence stay exact).  ``estimator`` selects how the layer-wise
+    plans read the sensitivity table (:func:`mlakv.policy.plan.allocation_table`).
     """
     d_c, d_r = geometry.d_c, geometry.d_r
     kw = dict(geometry=geometry, recent_pages=recent_pages, sink_pages=sink_pages, page_size=page_size)
@@ -170,6 +187,13 @@ def build_configs(
         configs[cfg.name] = cfg
 
     add(_plan_config("bf16", "exact", Plan.uniform(num_layers), **kw))
+    exact = configs["bf16"]
+    add(CacheConfig(
+        name="null-read", family="exact", bytes_per_token=exact.bytes_per_token,
+        read_spec=null_read_spec(num_layers, recent_pages=recent_pages, sink_pages=sink_pages,
+                                 page_size=page_size),
+        make_rule=exact.make_rule, plan=exact.plan,
+    ))
     for c, r in UNIFORM:
         add(_plan_config(f"C{c}R{r}", "uniform", Plan.uniform(num_layers, c, r), **kw))
     # Ablations of the protected window on three representative precisions:
@@ -204,20 +228,28 @@ def build_configs(
 
     # ---- layer-wise plans at the byte budgets of the uniform configurations ----
     if table is not None:
-        ladder = demotion_ladder(table, geometry, z=z)
+        ladder = demotion_ladder(table, geometry, estimator=estimator)
+        nopool = demotion_ladder(table, geometry, estimator="ucb")
         flat = uniform_ladder(num_layers, geometry)
         joint = uniform_ladder(num_layers, geometry, joint_paths=True)
+
+        def on_ladder(steps, budget):
+            return ladder_plan_for_budget(steps, num_layers, geometry, budget)
+
         for c, r in UNIFORM:
             ref = f"C{c}R{r}"
             budget = configs[ref].bytes_per_token
             add(_plan_config(f"opt@{ref}", "layerwise",
-                             optimal_static_plan(table, geometry, budget, z=z), **kw))
-            add(_plan_config(f"ladder@{ref}", "layerwise",
-                             ladder_plan_for_budget(ladder, num_layers, geometry, budget), **kw))
-            add(_plan_config(f"flat-ladder@{ref}", "ablation",
-                             ladder_plan_for_budget(flat, num_layers, geometry, budget), **kw))
-            add(_plan_config(f"joint-ladder@{ref}", "ablation",
-                             ladder_plan_for_budget(joint, num_layers, geometry, budget), **kw))
+                             optimal_static_plan(table, geometry, budget, estimator=estimator), **kw))
+            add(_plan_config(f"ladder@{ref}", "layerwise", on_ladder(ladder, budget), **kw))
+            add(_plan_config(f"flat-ladder@{ref}", "ablation", on_ladder(flat, budget), **kw))
+            add(_plan_config(f"joint-ladder@{ref}", "ablation", on_ladder(joint, budget), **kw))
+            add(_plan_config(f"nopool-ladder@{ref}", "ablation", on_ladder(nopool, budget), **kw))
+        for percent in BETWEEN:
+            ref, budget = f"f{percent}", percent / 100 * exact.bytes_per_token
+            add(_plan_config(f"ladder@{ref}", "layerwise", on_ladder(ladder, budget), **kw))
+            add(_plan_config(f"flat-ladder@{ref}", "ablation", on_ladder(flat, budget), **kw))
+            add(_plan_config(f"nopool-ladder@{ref}", "ablation", on_ladder(nopool, budget), **kw))
     if names is not None:
         missing = [n for n in names if n not in configs]
         if missing:

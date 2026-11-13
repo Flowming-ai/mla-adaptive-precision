@@ -1,7 +1,8 @@
 #!/bin/bash
 # Second pipeline, independent of the main one: benchmarks on this GPU, the
 # small model (trained here, then taken through the whole method), LongBench.
-GENERATION=3  # latent basis for both paths (scripts/fit_basis.py); earlier generations: none, content only
+GENERATION=4  # calibration against null reads, with levels and pooled estimates; earlier generations:
+              # no basis, basis for the content path only, entry-by-entry sensitivity estimates
 source "$(dirname "$0")/common.sh"
 
 # The stages are inside a function because bash reads a script while it runs
@@ -16,6 +17,12 @@ pipeline() {
     export MLAKV_CODES=rise
     BASIS_OPTS="--content hadamard --rope hadamard"
     G=0; N=512
+
+    # Stages whose result does not involve the sensitivity table are not repeated
+    # for a generation that only changed the calibration.
+    for S in kernels_g512 kernels_g64 conversion basis_chat basis_small small_codec small_shift small_e2e; do
+        [ -e "$ROOT/done/side.3/$S" ] && touch "$DONE/$S"
+    done
 
     # Read latency of the kernels and cost of demotion (synthetic cache, one layer).
     stage kernels_g512   $PY experiments/kernel_latency.py --content-group 512 --tag _g512 \
@@ -44,6 +51,7 @@ pipeline() {
     # Training does not involve the cache: a checkpoint trained by the first
     # generation of this pipeline is kept.
     [ -e "$ROOT/done/side/train_small" ] && touch "$DONE/train_small"
+    [ -e "$ROOT/done/side.3/train_small" ] && touch "$DONE/train_small"
     stage train_small    $PY scripts/train_small.py --tokenizer $LITE --out $SMALL --length 4096 --batch 8 --steps 12000
     SS=results/sensitivity_mla-small_g$([ $G = 0 ] && echo 128 || echo $G).json
     after train_small && stage basis_small   $PY scripts/fit_basis.py --model $SMALL $BASIS_OPTS
