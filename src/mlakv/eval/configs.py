@@ -31,6 +31,15 @@ Families
     included (its code is unreleased); the paper's own "RTN" rows are the
     corresponding numbers.
 
+``quarot-C4R4`` / ``-C2R4`` (+ ``-noprotect``)  (baseline)
+    The QuaRot adaptation that QuantMLA compares with (its Appendix D.2): the
+    same quantiser and protection policy, applied to the content latent after a
+    fixed Hadamard rotation of its normalised form (before the gain of the
+    RMSNorm, where the rotation can be fused into the weights offline) and to
+    the RoPE key after a fixed Hadamard rotation of the rotated key.  Needs
+    the gains of the model (``gains``).  QuantMLA uses the plain Hadamard
+    matrix; ours carries random signs, which changes nothing in distribution.
+
 The baselines are defined on the latents of the reference model.  When the
 model caches its latents in another basis (:mod:`mlakv.model.basis`) their
 codecs are applied in the reference basis all the same
@@ -49,6 +58,7 @@ import torch
 
 from mlakv.calib.sensitivity import read_spec_for_plan
 from mlakv.eval.generate import PlanRule, StorageRule, TokenWindowRule
+from mlakv.model.basis import hadamard_rotation
 from mlakv.policy.plan import (
     CacheGeometry,
     Plan,
@@ -59,7 +69,7 @@ from mlakv.policy.plan import (
     plan_after,
     uniform_ladder,
 )
-from mlakv.quant.codecs import BF16, FP8, AffineInt, Codec, InBasis
+from mlakv.quant.codecs import BF16, FP8, AffineInt, InBasis
 from mlakv.quant.readspec import StaticReadSpec
 
 UNIFORM = [(8, 16), (8, 8), (4, 8), (4, 4), (2, 8), (2, 4), (2, 2)]
@@ -90,23 +100,23 @@ def _plan_config(
     )
 
 
-def _in_reference_basis(content: Codec, rope: Codec, bases: Sequence | None, num_layers: int):
-    """Per-layer codecs that apply ``content``/``rope`` to the latents of the reference model."""
-    contents, ropes = [content] * num_layers, [rope] * num_layers
-    for i, basis in enumerate(bases or ()):
-        if basis.content is not None:
-            contents[i] = InBasis.undoing(content, basis.content, basis.content_inv)
-        if basis.rope_scale is not None:
-            scale = basis.rope_scale
-            ropes[i] = InBasis.undoing(rope, torch.diag(1.0 / scale), torch.diag(scale))
-    return contents, ropes
-
-
 def _token_config(
     name: str, num_layers: int, content, rope, window: int, sink: int, d_c: int, d_r: int,
     bases: Sequence | None = None,
 ) -> CacheConfig:
-    contents, ropes = _in_reference_basis(content, rope, bases, num_layers)
+    """A baseline with token-granular protection.
+
+    ``content`` and ``rope`` are one codec for all layers or a list with one
+    codec per layer; either way they are defined on the reference latents.
+    """
+    per_layer = lambda codec: list(codec) if isinstance(codec, (list, tuple)) else [codec] * num_layers
+    contents, ropes = per_layer(content), per_layer(rope)
+    content, rope = contents[0], ropes[0]  # for the byte accounting
+    for i, basis in enumerate(bases or ()):
+        if basis.content is not None:
+            contents[i] = InBasis.undoing(contents[i], basis.content, basis.content_inv)
+        if basis.rope is not None:
+            ropes[i] = InBasis.undoing(ropes[i], basis.rope, basis.rope_inv)
     spec = [StaticReadSpec(content=contents[i], rope=ropes[i], window=window, sink=sink)
             for i in range(num_layers)]
     return CacheConfig(
@@ -136,12 +146,16 @@ def build_configs(
     names: Sequence[str] | None = None,
     z: float = 2.0,
     bases: Sequence | None = None,
+    gains: Sequence[torch.Tensor] | None = None,
+    seed: int = 0,
 ) -> dict[str, CacheConfig]:
     """All configurations (or those listed in ``names``), keyed by name.
 
     ``bases`` is the latent basis of the model the configurations are for
     (``model.latent_basis``); it only matters for the baselines, see the module
-    docstring.
+    docstring.  ``gains`` are the weights of the RMSNorm that produces the
+    content latent in every layer; with them the ``quarot-*`` baselines are
+    added (``seed`` selects their rotations).
 
     ``recent_pages`` / ``sink_pages`` define the protected window of our cache
     (default: the page being written, the two pages before it and the first
@@ -174,6 +188,19 @@ def build_configs(
         add(_token_config(f"quantmla-rtn-C{c}R{r}-noprotect", num_layers, content, rope, 1, 0, d_c, d_r, bases))
         if bases is not None:
             add(_token_config(f"quantmla-rtn-C{c}R{r}-ourbasis", num_layers, content, rope, 128, 4, d_c, d_r))
+        if gains is not None:
+            rotated = []
+            for i, gain in enumerate(gains):
+                q = hadamard_rotation(d_c, seed + i)
+                g = gain.detach().double().cpu()
+                rotated.append(InBasis.applying(content, q @ torch.diag(1.0 / g), torch.diag(g) @ q.T))
+            # ... and of the rotated RoPE key (QuantMLA, Appendix D.2, Eq. 43).
+            rotated_r = []
+            for i in range(num_layers):
+                q = hadamard_rotation(d_r, seed + 1000 + i)
+                rotated_r.append(InBasis.applying(rope, q, q.T))
+            add(_token_config(f"quarot-C{c}R{r}", num_layers, rotated, rotated_r, 128, 4, d_c, d_r, bases))
+            add(_token_config(f"quarot-C{c}R{r}-noprotect", num_layers, rotated, rotated_r, 1, 0, d_c, d_r, bases))
 
     # ---- layer-wise plans at the byte budgets of the uniform configurations ----
     if table is not None:

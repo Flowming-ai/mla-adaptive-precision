@@ -130,7 +130,8 @@ def main() -> None:
     probes = [Probe() for _ in range(L)]
     for w in token_windows(docs, args.stat_length, args.stat_windows, cfg.bos_token_id, seed=args.seed):
         model(w.unsqueeze(0).to(model.device), read_spec=probes)
-    rms, planes, rotations, stat_rows = [], [], [], []
+    gains = [block.self_attn.kv_a_layernorm.weight.float() for block in model.layers]
+    rms, planes, rotations, rope_rotations, stat_rows = [], [], [], [], []
     for layer, probe in enumerate(probes):
         c, k_r = torch.cat(probe.c), torch.cat(probe.k_r)
         probe.c, probe.k_r = [], []
@@ -138,6 +139,7 @@ def main() -> None:
         rotation = hadamard_rotation(d_c, args.seed + layer).float().to(c.device)
         half = d_r // 2
         plane = ((k_r[:, :half].pow(2) + k_r[:, half:].pow(2)).mean(0) / 2).sqrt().clamp(min=1e-6)
+        rope_rotations.append(hadamard_rotation(d_r, args.seed + 1000 + layer).float().to(c.device))
         rms.append(channel)
         planes.append(plane)
         rotations.append(rotation)
@@ -155,13 +157,16 @@ def main() -> None:
             "r_crest_median": crest(k_r).median().item(),
             "r_crest_p95": crest(k_r).quantile(0.95).item(),
             "r_crest_median_eq": crest(k_r / torch.cat([plane, plane])).median().item(),
+            "r_crest_median_had": crest(k_r @ hadamard_rotation(d_r, args.seed + 1000 + layer).float().to(c.device).T).median().item(),
             "r_kurtosis": ((k_r / k_r.pow(2).mean().sqrt()).pow(4).mean()).item(),
             "r_plane_rms_max_over_median": (plane.max() / plane.median()).item(),
         }
         for name in content:
-            row[f"err:{name}"], row[f"bias:{name}"] = relative_error(content_codec(name, channel, rotation), c)
+            codec = content_codec(name, channel, rotation, gains[layer])
+            row[f"err:{name}"], row[f"bias:{name}"] = relative_error(codec, c)
         for name in rope:
-            row[f"err:{name}"], row[f"bias:{name}"] = relative_error(rope_codec(name, plane, d_r), k_r)
+            row[f"err:{name}"], row[f"bias:{name}"] = relative_error(
+                rope_codec(name, plane, d_r, rope_rotations[layer]), k_r)
         stat_rows.append(row)
         print(f"layer {layer:2d}: crest {row['c_crest_median']:5.1f} (eq {row['c_crest_median_eq']:5.1f}, "
               f"had {row['c_crest_median_had']:4.1f}), top-8 energy {row['c_top8_energy']:.2f}, "
@@ -183,11 +188,11 @@ def main() -> None:
     for name in content + rope:
         t0 = time.time()
         if name.startswith("R:"):
-            r_codecs = [rope_codec(name, planes[i], d_r) for i in range(L)]
+            r_codecs = [rope_codec(name, planes[i], d_r, rope_rotations[i]) for i in range(L)]
             spec = [StaticReadSpec(content=lossless_c, rope=r_codecs[i], **protect) for i in range(L)]
             size = L * (lossless_c.bytes_per_token(d_c) + r_codecs[0].bytes_per_token(d_r))
         else:
-            codecs = [content_codec(name, rms[i], rotations[i]) for i in range(L)]
+            codecs = [content_codec(name, rms[i], rotations[i], gains[i]) for i in range(L)]
             spec = [StaticReadSpec(content=codecs[i], rope=lossless_r, **protect) for i in range(L)]
             size = L * (codecs[0].bytes_per_token(d_c) + lossless_r.bytes_per_token(d_r))
         error = sum(r[f"err:{name}"] for r in stat_rows) / L

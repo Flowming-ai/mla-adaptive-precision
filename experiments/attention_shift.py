@@ -44,8 +44,9 @@ from mlakv.model.basis import hadamard_rotation, latent_moments
 from mlakv.quant.candidates import content_codec, one_scale_per_token
 from mlakv.utils.run import RESULTS, load_model, model_tag, write_rows
 
-DEFAULT = ["rise4.g512", "tread4.g512", "rise4.g512.eq", "rise4.g512.had", "affine4.g64",
-           "rise2.g512", "tread2.g512", "rise2.g512.eq", "rise2.g512.had", "tread2.g512.had", "affine2.g64"]
+DEFAULT = ["rise4.g512", "tread4.g512", "rise4.g512.eq", "rise4.g512.had", "rise4.g512.nhad", "affine4.g64",
+           "rise2.g512", "tread2.g512", "rise2.g512.eq", "rise2.g512.had", "rise2.g512.nhad",
+           "tread2.g512.had", "affine2.g64", "affine2.g64.nhad"]
 
 
 @torch.no_grad()
@@ -88,6 +89,7 @@ def main() -> None:
     moments = latent_moments(model, token_windows(train, 2048, args.stat_windows, cfg.bos_token_id, seed=args.seed))
     rms = [m[0].sqrt().float().clamp(min=1e-6).to(device) for m in moments]
     rotations = [hadamard_rotation(d_c, args.seed + i).float().to(device) for i in range(L)]
+    gains = [block.self_attn.kv_a_layernorm.weight.float() for block in model.layers]
 
     windows = token_windows(tokenized_articles(tokenizer, "test"), args.length, args.windows, cfg.bos_token_id)
     T = args.length
@@ -116,7 +118,7 @@ def main() -> None:
             centre = inside.sum(-1, keepdim=True) / qz.sum(-1, keepdim=True)
             spread = torch.where(qz, scores - centre, torch.zeros_like(scores)).pow(2).sum(-1)
             for name in names:
-                c_hat = content_codec(name, rms[i], rotations[i]).qdq(c).float()
+                c_hat = content_codec(name, rms[i], rotations[i], gains[i]).qdq(c).float()
                 err = torch.einsum("qhd,kd->qhk", q_c, c_hat - c) * qz  # score error, zero on exact keys
                 p2 = torch.softmax((scores + err).masked_fill(~vis, neg), -1)
                 kl = (p * (p.clamp_min(1e-30).log() - p2.clamp_min(1e-30).log())).sum(-1)  # [Q, H]

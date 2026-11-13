@@ -2,7 +2,7 @@
 # Main pipeline on DeepSeek-V2-Lite, one GPU.  Order = importance: the tests
 # and the experiments behind the central claims come first, ablations and
 # extensions of the same experiments (more seeds, other budget levels) last.
-GENERATION=2  # the storage format below replaces the one of the first runs
+GENERATION=3  # latent basis for both paths (scripts/fit_basis.py); earlier generations: none, content only
 source "$(dirname "$0")/common.sh"
 
 # The stages are inside a function because bash reads a script while it runs
@@ -16,7 +16,7 @@ pipeline() {
     # ---- The storage format (chosen from the design study, results/codec_study_*.csv) ----
     export MLAKV_CODES=rise            # rounding rule of the nested codes in every stage below
     OTHER=tread                        # ... and the other rule, for one ablation
-    BASIS_OPTS="--content hadamard"    # latent basis of the checkpoint (scripts/fit_basis.py)
+    BASIS_OPTS="--content hadamard --rope hadamard"    # latent basis of the checkpoint (scripts/fit_basis.py)
     G=0;   N=512                       # main configuration: content coordinates per scale (0 = one scale per token)
     GA=64; NA=64                       # ablation: the other granularity
     # --------------------------------------------------------------------------------------

@@ -132,7 +132,7 @@ def test_routes_agree_in_a_rotated_latent_basis(model):
     reference_path = model(ids, attn="reference").float()
     scale = plain.abs().max().item()
     rounding = (plain - reference_path).abs().median().item() / scale  # route-to-route noise in bfloat16
-    model.set_latent_basis(*make_basis(model, content="hadamard", seed=3))
+    model.set_latent_basis(*make_basis(model, content="hadamard", rope="hadamard", seed=3))
     try:
         rotated = model(ids, attn="latent").float()
         # Same function: the rotated model is as close to the oracle path as the plain one.

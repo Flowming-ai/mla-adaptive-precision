@@ -19,10 +19,15 @@ outputs are unchanged.  The two products are computed once, so a read costs
 exactly what it cost before.  The only new work is ``c' = T c`` for a token
 that enters the cache, one ``d_c x d_c`` product per layer.
 
-The RoPE key has less freedom.  The position encoding turns each of its
-``d_r / 2`` coordinate planes by its own angle, and the stored key must remain
-a rotated key; what commutes with all these rotations is a scaling of whole
-planes.  The cache holds ``k' = k / s`` and the query is multiplied by ``s``.
+The RoPE key is cached *after* the position encoding has rotated it, and the
+query it meets is computed, and rotated, at every step anyway.  The score
+``q k^T`` of a rotated query and a rotated key is therefore unchanged if the
+cache holds ``k' = k T^T`` and the query becomes ``q' = q T^-1``, for any
+invertible ``T`` - one ``d_r x d_r`` product per query and per cached token.
+(What is *not* possible is to fold such a transform into the projection
+weights in front of the position encoding: only a scaling or rotation of whole
+rotation planes commutes with it.  QuantMLA restricts itself to that offline
+family; its QuaRot baseline uses the post-RoPE rotation described here.)
 
 What is offered
 ---------------
@@ -30,10 +35,13 @@ What is offered
     ``"hadamard"``: a randomised Hadamard rotation ``H diag(+-1) / sqrt(d_c)``
     (orthogonal, needs no data).  Every new coordinate is a signed mean of all
     old ones, so the coordinates of a token become alike whatever the latent
-    looked like.  ``"eq"``: every channel divided by its root-mean-square value
+    looked like.  ``"nhad"``: the same rotation applied to the latent before
+    the gain of its RMSNorm - the variant that could be fused into the weights
+    entirely.  ``"eq"``: every channel divided by its root-mean-square value
     over calibration text.  ``"eqhad"``: both.  ``"none"``.
 ``rope``
-    ``"eq"``: every plane divided by its root-mean-square value over
+    ``"hadamard"``: a randomised Hadamard rotation of the rotated key.
+    ``"eq"``: every rotation plane divided by its root-mean-square value over
     calibration text.  ``"none"``.
 
 A basis belongs to a checkpoint.  :func:`save_basis` writes it next to the
@@ -59,7 +67,8 @@ class LayerBasis:
 
     content: torch.Tensor | None = None  # T      [d_c, d_c]: the cache holds T c
     content_inv: torch.Tensor | None = None  # T^-1   [d_c, d_c]
-    rope_scale: torch.Tensor | None = None  # s      [d_r]: the cache holds k / s
+    rope: torch.Tensor | None = None  # T_r    [d_r, d_r]: the cache holds T_r k, the query is q T_r^-1
+    rope_inv: torch.Tensor | None = None  # T_r^-1 [d_r, d_r]
 
 
 def hadamard_rotation(n: int, seed: int) -> torch.Tensor:
@@ -122,7 +131,7 @@ def make_basis(
     ``windows`` (token tensors of calibration text) are needed only for the
     data-dependent choices (``"eq"``, ``"eqhad"`` and ``rope="eq"``).
     """
-    if content not in ("none", "hadamard", "eq", "eqhad") or rope not in ("none", "eq"):
+    if content not in ("none", "hadamard", "eq", "eqhad", "nhad") or rope not in ("none", "hadamard", "eq"):
         raise ValueError(f"unknown basis: content={content!r}, rope={rope!r}")
     needs_data = content in ("eq", "eqhad") or rope == "eq"
     if needs_data and not windows:
@@ -138,14 +147,21 @@ def make_basis(
             if content in ("eq", "eqhad"):
                 rms = m[0].sqrt().clamp(min=1e-6).cpu()
                 t, t_inv = torch.diag(1.0 / rms), torch.diag(rms)
-            if content in ("hadamard", "eqhad"):
+            if content == "nhad":  # rotate the normalised latent: undo the gain of its RMSNorm first
+                gain = model.layers[layer].self_attn.kv_a_layernorm.weight.detach().double().cpu()
+                t, t_inv = torch.diag(1.0 / gain), torch.diag(gain)
+            if content in ("hadamard", "eqhad", "nhad"):
                 q = hadamard_rotation(d_c, seed + layer)
                 t, t_inv = q @ t, t_inv @ q.T
             basis.content, basis.content_inv = t, t_inv
-        if rope == "eq":
+        if rope == "hadamard":
+            q = hadamard_rotation(d_r, seed + 1000 + layer)  # independent of the content rotations
+            basis.rope, basis.rope_inv = q, q.T
+        elif rope == "eq":
             half = d_r // 2  # plane i consists of the coordinates i and i + d_r / 2
             plane = ((m[1][:half] + m[1][half:]) / 2).sqrt().clamp(min=1e-6).cpu()
-            basis.rope_scale = torch.cat([plane, plane])
+            scale = torch.cat([plane, plane])
+            basis.rope, basis.rope_inv = torch.diag(1.0 / scale), torch.diag(scale)
         bases.append(basis)
     meta = {"content": content, "rope": rope, "seed": seed,
             "windows": len(windows) if needs_data else 0,
