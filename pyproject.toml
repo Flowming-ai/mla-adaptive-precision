@@ -7,8 +7,10 @@ requires-python = ">=3.11,<3.13"
 license = { text = "MIT" }
 dependencies = [
     # Core numerics. Triton is pulled in by the Linux wheels of torch and is
-    # used for the GPU decode / re-quantization kernels.
-    "torch>=2.7",
+    # used for the GPU kernels.  The CUDA 12.8 build is pinned because it covers
+    # both GPUs the results were produced on (H200, sm_90, and RTX 5060 Ti,
+    # sm_120) and runs on drivers from 570 on.
+    "torch==2.11.0",
     "numpy>=1.26",
     "safetensors>=0.4",
     # Tokenizer + checkpoint download only; the model code itself is ours.
@@ -28,6 +30,14 @@ dev = [
     "pytest>=8.0",
     "ruff>=0.6",
 ]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
 
 [build-system]
 requires = ["hatchling"]

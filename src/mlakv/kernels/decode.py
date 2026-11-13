@@ -107,36 +107,19 @@ def _stream(
 
 
 @triton.jit
-def _full(
-    raw,  # [BLOCK, NBYTES] code bytes of one path
-    step,
-    BITS: tl.constexpr,
-    FOLD: tl.constexpr,
-    BLOCK: tl.constexpr,
-    NG: tl.constexpr,
-    G: tl.constexpr,
-):
-    """All coordinates of a sub-byte path as one tile in natural order.
+def _qk(q, v, W: tl.constexpr):
+    """Scores ``[H, BLOCK] = q [H, W] . v [BLOCK, W]^T`` in float32.
 
-    Fallback for paths so narrow that a single stream would have fewer than 16
-    columns, the minimum a tensor-core product accepts (only the small test
-    configurations hit this).  The fields are re-ordered with ``tl.interleave``.
+    Tensor-core products need an inner dimension of at least 16.  Streams of
+    very narrow paths (for example a 16-wide RoPE key at 4 bits has two streams
+    of 8 columns; only the small test and demo models have such widths) are
+    multiplied element-wise instead.
     """
-    if BITS == 4:
-        code = tl.interleave((raw & 0xF).to(tl.int32), ((raw >> 4) & 0xF).to(tl.int32))
+    if W >= 16:
+        s = tl.dot(q, tl.trans(v))
     else:
-        f0 = (raw & 3).to(tl.int32)
-        f1 = ((raw >> 2) & 3).to(tl.int32)
-        f2 = ((raw >> 4) & 3).to(tl.int32)
-        f3 = ((raw >> 6) & 3).to(tl.int32)
-        code = tl.interleave(tl.interleave(f0, f2), tl.interleave(f1, f3))
-    odd = 2 * code + 1 - (1 << BITS)
-    if FOLD:
-        tile = odd.to(tl.float16)
-    else:
-        wide = tl.reshape(tl.broadcast_to(step[:, :, None], [BLOCK, NG, G]), [BLOCK, NG * G])
-        tile = (odd.to(tl.float32) * wide).to(tl.float16)
-    return tile
+        s = tl.sum(q[:, None, :].to(tl.float32) * v[None, :, :].to(tl.float32), axis=2)
+    return s
 
 
 @triton.jit
@@ -180,11 +163,8 @@ def _decode_partial_kernel(
     # and the width of one stream.
     CB: tl.constexpr = DC * C_BITS // 8  # bytes per token of an integer content page
     RB: tl.constexpr = DR * R_BITS // 8
-    # A stream needs at least 16 columns; narrower paths use one re-ordered tile.
-    NSC: tl.constexpr = 1 if (C_BITS == 16 or CB < 16) else 8 // C_BITS
-    NSR: tl.constexpr = 1 if (R_BITS == 16 or RB < 16) else 8 // R_BITS
-    FULL_C: tl.constexpr = C_BITS < 8 and NSC == 1
-    FULL_R: tl.constexpr = R_BITS < 8 and NSR == 1
+    NSC: tl.constexpr = 1 if C_BITS == 16 else 8 // C_BITS
+    NSR: tl.constexpr = 1 if R_BITS == 16 else 8 // R_BITS
     WC: tl.constexpr = DC // NSC  # columns of one content stream / accumulator
     WR: tl.constexpr = DR // NSR
     NGC: tl.constexpr = DC // GC
@@ -263,18 +243,15 @@ def _decode_partial_kernel(
                     step_c = tl.load(
                         sc_ptr + offs_i[:, None] * NGC + tl.arange(0, NGC)[None, :]
                     ).to(tl.float32) * (1.0 / (1 << C_BITS))
-                if FULL_C:
-                    c0 = _full(raw_c, step_c, C_BITS, FOLD_C, BLOCK, NGC, GC)
-                else:
-                    c0 = _stream(raw_c, step_c, 0, C_BITS, FOLD_C, BLOCK, NGC, GC // NSC)
-                s = tl.dot(qc0, tl.trans(c0))
+                c0 = _stream(raw_c, step_c, 0, C_BITS, FOLD_C, BLOCK, NGC, GC // NSC)
+                s = _qk(qc0, c0, WC)
                 if NSC > 1:
                     c1 = _stream(raw_c, step_c, 1, C_BITS, FOLD_C, BLOCK, NGC, GC // NSC)
-                    s += tl.dot(qc1, tl.trans(c1))
+                    s += _qk(qc1, c1, WC)
                 if NSC > 2:
                     c2 = _stream(raw_c, step_c, 2, C_BITS, FOLD_C, BLOCK, NGC, GC // NSC)
                     c3 = _stream(raw_c, step_c, 3, C_BITS, FOLD_C, BLOCK, NGC, GC // NSC)
-                    s += tl.dot(qc2, tl.trans(c2)) + tl.dot(qc3, tl.trans(c3))
+                    s += _qk(qc2, c2, WC) + _qk(qc3, c3, WC)
                 if FOLD_C:
                     s = s * step_c[None, :]
 
@@ -297,18 +274,15 @@ def _decode_partial_kernel(
                     step_r = tl.load(
                         sr_ptr + offs_i[:, None] * NGR + tl.arange(0, NGR)[None, :]
                     ).to(tl.float32) * (1.0 / (1 << R_BITS))
-                if FULL_R:
-                    r0 = _full(raw_r, step_r, R_BITS, FOLD_R, BLOCK, NGR, GR)
-                else:
-                    r0 = _stream(raw_r, step_r, 0, R_BITS, FOLD_R, BLOCK, NGR, GR // NSR)
-                sr = tl.dot(qr0, tl.trans(r0))
+                r0 = _stream(raw_r, step_r, 0, R_BITS, FOLD_R, BLOCK, NGR, GR // NSR)
+                sr = _qk(qr0, r0, WR)
                 if NSR > 1:
                     r1 = _stream(raw_r, step_r, 1, R_BITS, FOLD_R, BLOCK, NGR, GR // NSR)
-                    sr += tl.dot(qr1, tl.trans(r1))
+                    sr += _qk(qr1, r1, WR)
                 if NSR > 2:
                     r2 = _stream(raw_r, step_r, 2, R_BITS, FOLD_R, BLOCK, NGR, GR // NSR)
                     r3 = _stream(raw_r, step_r, 3, R_BITS, FOLD_R, BLOCK, NGR, GR // NSR)
-                    sr += tl.dot(qr2, tl.trans(r2)) + tl.dot(qr3, tl.trans(r3))
+                    sr += _qk(qr2, r2, WR) + _qk(qr3, r3, WR)
                 if FOLD_R:
                     sr = sr * step_r[None, :]
                 s += sr

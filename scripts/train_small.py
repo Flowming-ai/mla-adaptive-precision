@@ -27,7 +27,7 @@ import torch
 from mlakv.config import small_mla_config
 from mlakv.data.text import TextTokenizer, tokenized_articles
 from mlakv.model.loader import save_checkpoint
-from mlakv.model.train import lm_loss
+from mlakv.model.train import lm_loss, lm_loss_backward
 from mlakv.model.transformer import MLATransformer
 
 
@@ -46,7 +46,7 @@ def validation_ppl(model, stream: torch.Tensor, length: int, max_windows: int = 
             break
         ids = stream[s : s + length].unsqueeze(0).cuda()
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            total += lm_loss(model, ids).item() * (length - 1)
+            total += lm_loss(model, ids).item() * (length - 1)  # one window: logits fit easily
         count += length - 1
     return math.exp(total / count)
 
@@ -63,13 +63,21 @@ def main() -> None:
     ap.add_argument("--weight-decay", type=float, default=0.05)
     ap.add_argument("--eval-every", type=int, default=1000)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--layers", type=int, default=None, help="override the number of layers")
+    ap.add_argument("--hidden", type=int, default=None, help="override the hidden size")
+    ap.add_argument("--train-articles", type=int, default=None,
+                    help="use only the first N training articles (quick trial runs)")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
     tokenizer = TextTokenizer(args.tokenizer)
-    train = torch.cat(tokenized_articles(tokenizer, "train"))
+    train = torch.cat(tokenized_articles(tokenizer, "train", args.train_articles))
     valid = torch.cat(tokenized_articles(tokenizer, "validation"))
     config = small_mla_config(vocab_size=tokenizer.vocab_size)
+    if args.layers:
+        config.num_hidden_layers = args.layers
+    if args.hidden:
+        config.hidden_size, config.intermediate_size = args.hidden, int(2.75 * args.hidden)
     model = MLATransformer(config, device="cuda").train()
     for p in model.parameters():
         if p.ndim > 1:
@@ -99,13 +107,12 @@ def main() -> None:
     for step, ids in enumerate(batches(train, args.batch, args.length, args.steps, args.seed)):
         for group in opt.param_groups:
             group["lr"] = lr_at(step)
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            loss = lm_loss(model, ids.cuda())
         opt.zero_grad(set_to_none=True)
-        loss.backward()
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            loss = lm_loss_backward(model, ids.cuda())  # forward + backward, chunked output layer
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
-        running += loss.item()
+        running += loss
         if (step + 1) % args.eval_every == 0 or step + 1 == args.steps:
             model.eval()
             ppl = validation_ppl(model, valid, args.length)

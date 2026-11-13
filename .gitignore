@@ -27,3 +27,7 @@ paper/*.blg
 paper/*.fls
 paper/*.fdb_latexmk
 paper/*.synctex.gz
+
+# resumable experiments keep their state next to the results
+results/*_state.pt
+results/smoke/

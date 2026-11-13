@@ -21,6 +21,12 @@ Outputs under ``results/``:
 * ``serving_<model>_<trace>.csv``           one row per policy and seed (summary metrics)
 * ``serving_<model>_<trace>_timeline.csv``  memory, budget and level over time
 * ``serving_<model>_<trace>_tokens.pt``     per-token latency and loss of every run
+* ``serving_<model>_<trace>_state.pt``      everything above after each run (for resuming)
+
+The three result files are rewritten after every run, and an interrupted
+experiment continues with the runs that are missing (``--fresh`` starts over).
+A resumed experiment re-uses the measured service time of the first start, so
+that all runs see exactly the same workload.
 
 Example::
 
@@ -33,12 +39,14 @@ from __future__ import annotations
 import argparse
 import math
 import time
+import traceback
 
 import torch
 
 from mlakv.cache.arena import ArenaCache
 from mlakv.eval.configs import ladder_plan_for_budget
 from mlakv.eval.generate import ladder_for_plan
+from mlakv.kernels.warmup import warm_kernels
 from mlakv.policy.controller import ControllerConfig, PrecisionController
 from mlakv.policy.plan import (
     Plan,
@@ -68,8 +76,13 @@ def rung_for_bytes(ladder, num_layers, geometry, target_bytes: float) -> int:
     return len(ladder)
 
 
-def build_policy(name: str, cache, geometry, table, num_layers: int, base: ControllerConfig):
-    """Return a controller implementing the policy ``name`` (see the module docstring)."""
+def build_policy(name: str, cache, geometry, table, num_layers: int, base: ControllerConfig,
+                 z: float = 2.0):
+    """Return a controller implementing the policy ``name`` (see the module docstring).
+
+    ``z`` is the confidence multiplier of the sensitivity table used wherever a
+    policy needs sensitivities (static optimum, calibrated ladder).
+    """
     def cfg(**kw):
         return ControllerConfig(**{**base.__dict__, **kw})
 
@@ -82,15 +95,15 @@ def build_policy(name: str, cache, geometry, table, num_layers: int, base: Contr
         return PrecisionController(cache, ladder, geometry, cfg(adaptive=False), start_level=len(ladder))
     target = Plan.uniform(num_layers, *parse_bits(ref)).bytes_per_token(geometry)
     if kind == "static-opt":
-        ladder = ladder_for_plan(optimal_static_plan(table, geometry, target), geometry)
+        ladder = ladder_for_plan(optimal_static_plan(table, geometry, target, z=z), geometry)
         return PrecisionController(cache, ladder, geometry, cfg(adaptive=False), start_level=len(ladder))
     if kind == "static-ladder":
         ladder = ladder_for_plan(
-            ladder_plan_for_budget(demotion_ladder(table, geometry), num_layers, geometry, target), geometry)
+            ladder_plan_for_budget(demotion_ladder(table, geometry, z=z), num_layers, geometry, target), geometry)
         return PrecisionController(cache, ladder, geometry, cfg(adaptive=False), start_level=len(ladder))
     ladders = {
-        "adaptive": lambda: demotion_ladder(table, geometry),
-        "adaptive-nohyst": lambda: demotion_ladder(table, geometry),
+        "adaptive": lambda: demotion_ladder(table, geometry, z=z),
+        "adaptive-nohyst": lambda: demotion_ladder(table, geometry, z=z),
         "adaptive-flat": lambda: uniform_ladder(num_layers, geometry),
         "adaptive-joint": lambda: uniform_ladder(num_layers, geometry, joint_paths=True),
     }
@@ -124,7 +137,10 @@ def main() -> None:
         "adaptive-flat@C2R4", "adaptive-joint@C2R4", "adaptive-nohyst@C2R4"])
     ap.add_argument("--trace", default="dips", choices=["constant", "tight", "dips", "walk"])
     ap.add_argument("--requests", type=int, default=120)
-    ap.add_argument("--rate", type=float, default=1.0, help="mean arrivals per second")
+    ap.add_argument("--rate", type=float, default=0.0,
+                    help="mean arrivals per second; 0 = derive from the measured service time and --load")
+    ap.add_argument("--load", type=float, default=0.8,
+                    help="offered load relative to the capacity of the unconstrained exact cache")
     ap.add_argument("--prompt-lengths", type=int, nargs="+", default=[2048, 4096, 8192])
     ap.add_argument("--output-length", type=int, default=128)
     ap.add_argument("--max-batch", type=int, default=8)
@@ -132,18 +148,33 @@ def main() -> None:
     ap.add_argument("--high", type=float, default=1.0,
                     help="high budget, as a multiple of the bfloat16 bytes of max_batch mean-length sequences")
     ap.add_argument("--low", type=float, default=0.35, help="low budget, same unit")
-    ap.add_argument("--period", type=float, default=30.0)
+    ap.add_argument("--period", type=float, default=6.0,
+                    help="period of the budget trace, in units of the measured service time of a request")
     ap.add_argument("--duty", type=float, default=0.4)
     ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     ap.add_argument("--content-group", type=int, default=0,
                     help="content coordinates per scale; 0 = one scale per token (folded kernel)")
     ap.add_argument("--recent-pages", type=int, default=2)
+    ap.add_argument("--sink-pages", type=int, default=1)
+    ap.add_argument("--z", type=float, default=2.0)
     ap.add_argument("--page-size", type=int, default=64)
     ap.add_argument("--split-pages", type=int, default=8)
     ap.add_argument("--admission", default="prompt", choices=["prompt", "reserve"])
     ap.add_argument("--raise-patience", type=int, default=64)
     ap.add_argument("--tag", default="")
+    ap.add_argument("--fresh", action="store_true", help="ignore the runs of an interrupted experiment")
     args = ap.parse_args()
+
+    # State of an interrupted experiment with the same settings, if there is one.
+    tag = f"{model_tag(args.model)}_{args.trace}{args.tag}"
+    state_path = RESULTS / f"serving_{tag}_state.pt"
+    settings = {k: v for k, v in sorted(vars(args).items()) if k not in ("policies", "seeds", "fresh")}
+    state = {"settings": settings, "service": None, "rows": {}, "timeline": {}, "tokens": {}}
+    if state_path.exists() and not args.fresh:
+        previous = torch.load(state_path, weights_only=False)
+        if previous["settings"] == settings:
+            state = previous
+            print(f"resuming: {len(state['tokens'])} finished runs in {state_path.name}", flush=True)
 
     model, tokenizer = load_model(args.model)
     cfg = model.config
@@ -157,32 +188,81 @@ def main() -> None:
     unit = args.max_batch * mean_len * per_token  # bfloat16 bytes of a full batch
     high, low = args.high * unit, args.low * unit
     max_tokens = max(args.prompt_lengths) + args.output_length + args.page_size
-    base = ControllerConfig(recent_pages=args.recent_pages, raise_patience=args.raise_patience)
+    base = ControllerConfig(recent_pages=args.recent_pages, sink_pages=args.sink_pages,
+                            raise_patience=args.raise_patience)
 
-    rows, timeline_rows, token_dump = [], [], {}
+    def new_cache():
+        return ArenaCache(
+            cfg, int(1.3 * high) + (64 << 20), max_slots=args.max_batch, max_tokens=max_tokens,
+            page_size=args.page_size, split_pages=args.split_pages,
+            content_group=geometry.content_group,
+        )
+
+    def serve(policy: str, requests, trace, limit=None):
+        cache = new_cache()
+        controller = build_policy(policy, cache, geometry, table, cfg.num_hidden_layers, base, args.z)
+        engine = ServingEngine(model, cache, controller, max_batch=args.max_batch,
+                               prefill_chunk=args.prefill_chunk, budget_trace=trace,
+                               admission=args.admission)
+        return engine.run(requests, max_seconds=limit), cache, controller
+
+    # Compile all kernels, then measure how long a full batch of simultaneous
+    # requests takes on the exact cache without any memory pressure.  That
+    # service time fixes the time scale of the workload: the arrival rate is a
+    # fraction (--load) of the resulting capacity and the budget trace changes
+    # every few service times.  The first probe only warms up the libraries.
+    warm_kernels(cfg, page_size=args.page_size, split_pages=args.split_pages,
+                 content_group=geometry.content_group, verbose=True)
+    probe_requests = make_requests(stream, [0.0] * args.max_batch, args.prompt_lengths,
+                                   args.output_length, seed=10_007, bos_token_id=cfg.bos_token_id)
+    for _ in range(2):
+        result, cache, _ = serve("bf16", probe_requests, BudgetTrace.constant(high))
+        measured = summarize(result)["makespan_s"]
+        del cache
+    if state["service"] is None:
+        state["service"] = measured
+    service = state["service"]  # of the first start if the experiment was resumed
+    rate = args.rate if args.rate > 0 else args.load * args.max_batch / service
+    period = args.period * service
+    print(f"service time of a full batch {service:.2f} s -> arrival rate {rate:.3f}/s, "
+          f"budget period {period:.1f} s", flush=True)
+
+    def save() -> None:
+        """Rewrite the result files from ``state`` (called after every run)."""
+        RESULTS.mkdir(parents=True, exist_ok=True)
+        torch.save(state, state_path)
+        write_rows(RESULTS / f"serving_{tag}.csv", state["rows"].values(), vars(args))
+        write_rows(RESULTS / f"serving_{tag}_timeline.csv",
+                   [t for rows in state["timeline"].values() for t in rows], vars(args))
+        torch.save(state["tokens"], RESULTS / f"serving_{tag}_tokens.pt")
+
     for seed in args.seeds:
-        arrivals = poisson_arrivals(args.requests, args.rate, seed=seed)
-        requests = make_requests(stream, arrivals, args.prompt_lengths, args.output_length, seed=seed)
+        arrivals = poisson_arrivals(args.requests, rate, seed=seed)
+        requests = make_requests(stream, arrivals, args.prompt_lengths, args.output_length,
+                                 seed=seed, bos_token_id=cfg.bos_token_id)
         horizon = arrivals[-1] * 3 + 600
-        trace = make_trace(args.trace, high, low, args.period, args.duty, horizon, seed)
-        reference_nll = None
+        trace = make_trace(args.trace, high, low, period, args.duty, horizon, seed)
         for policy in args.policies:
-            cache = ArenaCache(
-                cfg, int(1.3 * high) + (64 << 20), max_slots=args.max_batch, max_tokens=max_tokens,
-                page_size=args.page_size, split_pages=args.split_pages,
-                content_group=geometry.content_group,
-            )
-            controller = build_policy(policy, cache, geometry, table, cfg.num_hidden_layers, base)
-            engine = ServingEngine(model, cache, controller, max_batch=args.max_batch,
-                                   prefill_chunk=args.prefill_chunk, budget_trace=trace,
-                                   admission=args.admission)
+            key = (policy, seed)
+            if key in state["tokens"]:
+                continue
             t0 = time.time()
-            result = engine.run(requests)
+            # A policy that cannot keep up stops being interesting after a while;
+            # the cap keeps a pathological run from occupying the GPU for hours.
+            try:
+                result, cache, controller = serve(policy, requests, trace, limit=20 * arrivals[-1] + 600)
+            except Exception as error:  # noqa: BLE001  one failing policy must not lose the others
+                traceback.print_exc()
+                state["rows"][key] = {"policy": policy, "seed": seed, "trace": args.trace,
+                                      "error": repr(error)}
+                save()
+                torch.cuda.empty_cache()
+                continue
             summary = summarize(result)
             nll = torch.tensor([x for r in result.records for x in r.nll], dtype=torch.float64)
             gaps = torch.tensor([g for r in result.records for g in r.inter_token])
-            if policy == "bf16":
-                reference_nll = nll
+            reference = state["tokens"].get(("bf16", seed))
+            reference_nll = nll if policy == "bf16" else (reference["nll"] if reference else None)
             if reference_nll is not None and nll.numel() == reference_nll.numel():
                 diff = nll - reference_nll  # same tokens, different cache policy
                 summary["dnll_vs_bf16"] = diff.mean().item()
@@ -192,23 +272,21 @@ def main() -> None:
                    "conversion_gib_read": cache.stats.bytes_read / 2**30,
                    "demotions": controller.demotions, "relaxations": controller.relaxations,
                    "budget_high_gib": high / 2**30, "budget_low_gib": low / 2**30,
+                   "service_s": service, "arrival_rate": rate, "period_s": period,
                    "wall_s": time.time() - t0}
-            rows.append(row)
             step = max(1, len(result.timeline) // 400)
-            timeline_rows += [{"policy": policy, "seed": seed, **t} for t in result.timeline[::step]]
-            token_dump[(policy, seed)] = {"nll": nll.float(), "gaps": gaps.float(),
-                                          "ttft": torch.tensor([r.ttft for r in result.records])}
+            state["rows"][key] = row
+            state["timeline"][key] = [{"policy": policy, "seed": seed, **t} for t in result.timeline[::step]]
+            state["tokens"][key] = {"nll": nll, "gaps": gaps.float(),
+                                    "ttft": torch.tensor([r.ttft for r in result.records])}
             print(f"seed {seed} {policy:22s} p50 {1e3 * summary['tbt_p50']:7.1f} ms  "
                   f"p95 {1e3 * summary['tbt_p95']:8.1f} ms  ttft95 {summary['ttft_p95']:6.2f} s  "
                   f"ppl {summary['ppl']:8.3f}  preempt {summary['preemptions']:3d}  "
                   f"level {summary['max_level']:3d}  ({row['wall_s']:.0f} s)", flush=True)
-            del cache, engine, controller
+            del cache, controller
             torch.cuda.empty_cache()
-
-    tag = f"{model_tag(args.model)}_{args.trace}{args.tag}"
-    write_rows(RESULTS / f"serving_{tag}.csv", rows, vars(args))
-    write_rows(RESULTS / f"serving_{tag}_timeline.csv", timeline_rows, vars(args))
-    torch.save(token_dump, RESULTS / f"serving_{tag}_tokens.pt")
+            save()
+    save()
 
 
 if __name__ == "__main__":

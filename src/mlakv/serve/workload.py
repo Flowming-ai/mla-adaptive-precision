@@ -14,8 +14,8 @@ from __future__ import annotations
 
 import bisect
 import random
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Sequence
 
 import torch
 
@@ -58,7 +58,7 @@ class BudgetTrace:
 
     # -- generators --------------------------------------------------------
     @classmethod
-    def constant(cls, budget: float) -> "BudgetTrace":
+    def constant(cls, budget: float) -> BudgetTrace:
         return cls([0.0], [budget])
 
     @classmethod
@@ -70,7 +70,7 @@ class BudgetTrace:
         duty: float,
         horizon: float,
         start: float = 0.0,
-    ) -> "BudgetTrace":
+    ) -> BudgetTrace:
         """Budget ``high`` that drops to ``low`` for ``duty * period`` seconds every period.
 
         Models a co-located tenant (another model, a prefill burst) that
@@ -92,7 +92,7 @@ class BudgetTrace:
     @classmethod
     def random_walk(
         cls, high: float, low: float, interval: float, horizon: float, seed: int = 0, levels: int = 5
-    ) -> "BudgetTrace":
+    ) -> BudgetTrace:
         """Budget that moves between ``levels`` evenly spaced values every ``interval`` seconds."""
         rng = random.Random(seed)
         grid = [low + (high - low) * i / (levels - 1) for i in range(levels)]
@@ -123,6 +123,7 @@ def make_requests(
     prompt_lengths: Sequence[int],
     output_length: int,
     seed: int = 0,
+    bos_token_id: int | None = None,
 ) -> list[Request]:
     """Cut one request out of a document per arrival.
 
@@ -131,6 +132,8 @@ def make_requests(
         arrivals: arrival time of every request.
         prompt_lengths: allowed prompt lengths; one is drawn per request.
         output_length: number of target tokens of every request.
+        bos_token_id: if given, every prompt starts with this token (and holds
+            one text token less), as the model saw during training.
 
     Documents are used in a shuffled order and re-used cyclically if there are
     fewer documents than requests; a document must be at least as long as the
@@ -153,5 +156,7 @@ def make_requests(
             raise ValueError(f"no document with at least {need} tokens")
         offset = rng.randrange(0, doc.numel() - need + 1)
         piece = doc[offset : offset + need]
+        if bos_token_id is not None:
+            piece = torch.cat([torch.tensor([bos_token_id], dtype=piece.dtype), piece[:-1]])
         requests.append(Request(rid, float(arrival), piece[:n_in].clone(), piece[n_in:].clone()))
     return requests

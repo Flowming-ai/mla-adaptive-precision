@@ -30,6 +30,13 @@ from mlakv.policy.plan import SensitivityTable
 from mlakv.utils.run import RESULTS, geometry_of, load_model, model_tag, write_rows
 
 
+def _json_or_none(line: str):
+    try:
+        return json.loads(line)
+    except json.JSONDecodeError:
+        return None
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("--model", required=True)
@@ -43,9 +50,13 @@ def main() -> None:
     ap.add_argument("--content-group", type=int, default=64,
                     help="content coordinates per scale; 0 = one scale per token")
     ap.add_argument("--recent-pages", type=int, default=2)
+    ap.add_argument("--sink-pages", type=int, default=1)
+    ap.add_argument("--z", type=float, default=2.0)
     ap.add_argument("--page-size", type=int, default=64)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--tag", default="")
+    ap.add_argument("--fresh", action="store_true",
+                    help="ignore predictions of an earlier, interrupted run")
     args = ap.parse_args()
 
     model, tokenizer = load_model(args.model)
@@ -53,7 +64,8 @@ def main() -> None:
     geometry = geometry_of(cfg, args.content_group)
     table = SensitivityTable.load(args.sensitivity) if args.sensitivity else None
     configs = build_configs(cfg.num_hidden_layers, geometry, table, recent_pages=args.recent_pages,
-                            page_size=args.page_size, names=args.configs)
+                            sink_pages=args.sink_pages, page_size=args.page_size,
+                            names=args.configs, z=args.z)
     newline_ids = set(tokenizer.encode("\n"))  # first-line tasks stop at a line break
 
     samples = []
@@ -62,28 +74,59 @@ def main() -> None:
     encoded = [longbench.build_input_ids(s, tokenizer, args.max_prompt_tokens) for s in samples]
     print(f"{len(samples)} samples, prompt lengths {min(map(len, encoded))}..{max(map(len, encoded))} tokens")
 
-    tag = f"{model_tag(args.model)}_g{args.content_group}{args.tag}"
-    scores: dict[tuple[str, str, str], list[float]] = defaultdict(list)
-    with (RESULTS / f"longbench_{tag}_preds.jsonl").open("w") as preds:
+    tag = f"{model_tag(args.model)}_g{geometry.content_group}{args.tag}"
+    preds_path = RESULTS / f"longbench_{tag}_preds.jsonl"
+    RESULTS.mkdir(parents=True, exist_ok=True)
+
+    # The run is resumable: every prediction is appended to the predictions file
+    # as soon as it exists, and a later run with the same settings skips what is
+    # already there.  The first line of the file records the settings that
+    # determine a prediction; if they differ, the file is started afresh.
+    settings = {k: getattr(args, k) for k in (
+        "model", "sensitivity", "max_prompt_tokens", "content_group", "recent_pages",
+        "sink_pages", "z", "page_size", "seed", "per_bucket")}
+    done: dict[tuple[str, str, int], dict] = {}
+    if preds_path.exists() and not args.fresh:
+        lines = preds_path.read_text().splitlines()
+        header = _json_or_none(lines[0]) if lines else None
+        if header == {"settings": settings}:
+            for line in lines[1:]:
+                record = _json_or_none(line)  # None: a line cut off when the job was killed
+                if record is not None:
+                    done[(record["config"], record["task"], record["index"])] = record
+            print(f"resuming: {len(done)} predictions found in {preds_path.name}")
+    with preds_path.open("w") as preds:
+        preds.write(json.dumps({"settings": settings}) + "\n")
+        for record in done.values():
+            preds.write(json.dumps(record) + "\n")
+        preds.flush()
         for name, config in configs.items():
             t0 = time.time()
             cache = ReferenceCache(cfg, page_size=args.page_size, device=model.device,
                                    dtype=torch.bfloat16, content_group=geometry.content_group)
             rule = config.make_rule(cache)
             for sample, ids in zip(samples, encoded):
+                key = (name, sample.task, sample.index)
+                if key in done:
+                    continue
                 stop = newline_ids if sample.task in longbench.FIRST_LINE_ONLY else ()
                 out = greedy_generate(model, cache, rule, ids, longbench.max_new_tokens(sample.task),
                                       eos_token_id=cfg.eos_token_id, stop_ids=stop)
                 text = tokenizer.decode(out)
-                value = longbench.score(sample, text)
-                scores[(name, sample.task, sample.bucket)].append(value)
-                preds.write(json.dumps({"config": name, "task": sample.task, "index": sample.index,
-                                        "bucket": sample.bucket, "prompt_tokens": len(ids),
-                                        "prediction": text, "answers": sample.answers,
-                                        "score": value}) + "\n")
-            mean = sum(v for (n, _, _), vs in scores.items() if n == name for v in vs) / len(samples)
-            print(f"{name:28s} mean score {100 * mean:6.2f}   ({time.time() - t0:.0f} s)", flush=True)
+                done[key] = {"config": name, "task": sample.task, "index": sample.index,
+                             "bucket": sample.bucket, "prompt_tokens": len(ids),
+                             "prediction": text, "answers": sample.answers,
+                             "score": longbench.score(sample, text)}
+                preds.write(json.dumps(done[key]) + "\n")
+                preds.flush()
+            values = [done[(name, s.task, s.index)]["score"] for s in samples]
+            print(f"{name:28s} mean score {100 * sum(values) / len(values):6.2f}   "
+                  f"({time.time() - t0:.0f} s)", flush=True)
 
+    scores: dict[tuple[str, str, str], list[float]] = defaultdict(list)
+    for name in configs:
+        for sample in samples:
+            scores[(name, sample.task, sample.bucket)].append(done[(name, sample.task, sample.index)]["score"])
     rows = [
         {"config": name, "task": task, "bucket": bucket, "n": len(vs), "score": 100 * sum(vs) / len(vs),
          "bytes_per_token": configs[name].bytes_per_token}

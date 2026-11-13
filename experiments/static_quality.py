@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import time
+import traceback
 
 from mlakv.data.text import token_windows, tokenized_articles
 from mlakv.eval.configs import build_configs
@@ -33,6 +34,8 @@ def main() -> None:
     ap.add_argument("--content-group", type=int, default=64,
                     help="content coordinates per scale; 0 = one scale per token")
     ap.add_argument("--recent-pages", type=int, default=2)
+    ap.add_argument("--sink-pages", type=int, default=1)
+    ap.add_argument("--z", type=float, default=2.0)
     ap.add_argument("--page-size", type=int, default=64)
     ap.add_argument("--configs", nargs="+", default=None)
     ap.add_argument("--tag", default="")
@@ -43,7 +46,8 @@ def main() -> None:
     geometry = geometry_of(cfg, args.content_group)
     table = SensitivityTable.load(args.sensitivity) if args.sensitivity else None
     configs = build_configs(cfg.num_hidden_layers, geometry, table, recent_pages=args.recent_pages,
-                            page_size=args.page_size, names=args.configs)
+                            sink_pages=args.sink_pages, page_size=args.page_size,
+                            names=args.configs, z=args.z)
     docs = tokenized_articles(tokenizer, args.split)
     windows = token_windows(docs, args.length, args.windows, cfg.bos_token_id)
     skip = (args.recent_pages + 1) * args.page_size
@@ -51,21 +55,28 @@ def main() -> None:
 
     base = window_losses(model, windows)
     full = configs["bf16"].bytes_per_token if "bf16" in configs else cfg.num_hidden_layers * cfg.latent_dim * 2
+    tag = f"{model_tag(args.model)}_g{geometry.content_group}{args.tag}"
+    meta = {**vars(args), "windows_used": len(windows), "skip_first": skip}
     rows = []
     for name, config in configs.items():
         t0 = time.time()
-        losses = base if config.read_spec is None else window_losses(model, windows, config.read_spec)
         row = {"config": name, "family": config.family, "bytes_per_token": config.bytes_per_token,
                "compression": full / config.bytes_per_token}
-        row.update(compare(base, losses, skip_first=skip, bucket_edges=edges))
+        try:
+            losses = base if config.read_spec is None else window_losses(model, windows, config.read_spec)
+            row.update(compare(base, losses, skip_first=skip, bucket_edges=edges))
+        except Exception as error:  # noqa: BLE001  one failing configuration must not lose the others
+            traceback.print_exc()
+            row["error"] = repr(error)
+            rows.append(row)
+            continue
         if config.plan is not None:
             row["plan"] = config.plan.label()
         rows.append(row)
         print(f"{name:28s} {config.bytes_per_token:8.0f} B/tok  ppl {row['ppl']:8.4f}  "
               f"dnll {row['dnll']:+.5f} +- {row['dnll_se']:.5f}   ({time.time() - t0:.0f} s)", flush=True)
-    tag = f"{model_tag(args.model)}_g{args.content_group}{args.tag}"
-    write_rows(RESULTS / f"static_quality_{tag}.csv", rows,
-               {**vars(args), "windows_used": len(windows), "skip_first": skip})
+        write_rows(RESULTS / f"static_quality_{tag}.csv", rows, meta)  # rewritten after every configuration
+    write_rows(RESULTS / f"static_quality_{tag}.csv", rows, meta)
 
 
 if __name__ == "__main__":

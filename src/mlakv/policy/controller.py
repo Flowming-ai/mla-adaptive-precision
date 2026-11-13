@@ -36,9 +36,12 @@ Three operations
     Called once per decode step.  Precision that was given up cannot be
     restored for pages that are already stored, but new pages can be written
     better again.  When usage has stayed below ``raise_below`` of the budget for
-    ``raise_patience`` consecutive steps, the level is decreased by one rung.
-    Requiring a sustained margin is the hysteresis that keeps the write plan
-    from oscillating when the budget does.
+    ``raise_patience`` consecutive steps, the level returns to 0: pages that age
+    from then on are stored exactly, and the ladder is walked again from the top
+    if pressure comes back (pages that are already low are skipped, so this
+    costs nothing extra).  Requiring a sustained margin is the hysteresis that
+    keeps the write plan from oscillating when the budget does.  With
+    ``relax_step`` the level decreases by that many rungs per trigger instead.
 
 A controller with ``adaptive=False`` never changes its level.  With level ``k``
 it implements "always store aged pages with plan ``k``", which covers the
@@ -49,8 +52,8 @@ code path and differ only in ladder, level and adaptivity.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Sequence
 
 from mlakv.policy.plan import CacheGeometry, Plan, Step, plan_after
 
@@ -62,7 +65,8 @@ class ControllerConfig:
     high_water: float = 0.97  # demote when usage + request exceeds this fraction of the budget
     low_water: float = 0.90  # ... until usage + request is below this fraction
     raise_below: float = 0.75  # usage fraction under which better writes are considered
-    raise_patience: int = 64  # consecutive steps below ``raise_below`` before relaxing one rung
+    raise_patience: int = 64  # consecutive steps below ``raise_below`` before relaxing
+    relax_step: int | None = None  # rungs given back per trigger (None: back to level 0)
     floor: int | None = None  # deepest level allowed (None: the whole ladder)
     adaptive: bool = True
 
@@ -186,7 +190,8 @@ class PrecisionController:
         else:
             self._below = 0
         if self._below >= self.cfg.raise_patience:
-            self.level -= 1
+            step = self.level if self.cfg.relax_step is None else self.cfg.relax_step
+            self.level = max(0, self.level - step)
             self.relaxations += 1
             self._below = 0
 

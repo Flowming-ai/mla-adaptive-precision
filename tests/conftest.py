@@ -9,19 +9,13 @@ weights.  The equivalence tests run both in float64 on the CPU (see
 
 from __future__ import annotations
 
-import importlib.util
-import sys
-from pathlib import Path
-
 import pytest
 import torch
 
 from mlakv.config import MLAConfig, tiny_test_config
 from mlakv.model.loader import copy_reference_weights, expected_parameter_names
 from mlakv.model.transformer import MLATransformer
-
-REPO = Path(__file__).resolve().parents[1]
-REFERENCE_DIR = REPO / "third_party" / "deepseek_v2"
+from mlakv.utils.reference import load_reference_module, reference_logits  # noqa: F401  (re-exported)
 
 
 def pytest_collection_modifyitems(config, items):
@@ -34,36 +28,9 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(skip)
 
 
-def _load_reference_module():
-    """Import the vendored reference files as a package without touching them.
-
-    ``modeling_deepseek.py`` does ``from .configuration_deepseek import ...``,
-    so both files are registered under a synthetic package name.
-    """
-    pkg_name = "deepseek_v2_reference"
-    if pkg_name + ".modeling_deepseek" in sys.modules:
-        return sys.modules[pkg_name + ".modeling_deepseek"], sys.modules[
-            pkg_name + ".configuration_deepseek"
-        ]
-    pkg_spec = importlib.util.spec_from_loader(pkg_name, loader=None, is_package=True)
-    pkg = importlib.util.module_from_spec(pkg_spec)
-    pkg.__path__ = [str(REFERENCE_DIR)]
-    sys.modules[pkg_name] = pkg
-    modules = []
-    for stem in ("configuration_deepseek", "modeling_deepseek"):
-        spec = importlib.util.spec_from_file_location(
-            f"{pkg_name}.{stem}", REFERENCE_DIR / f"{stem}.py"
-        )
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = module
-        spec.loader.exec_module(module)
-        modules.append(module)
-    return modules[1], modules[0]
-
-
 def build_reference_pair(config: MLAConfig, seed: int = 0, dtype=torch.float64):
     """Return ``(reference_model, our_model)`` with identical random weights."""
-    modeling, configuration = _load_reference_module()
+    modeling, configuration = load_reference_module()
     hf_config = configuration.DeepseekV2Config(
         **config.to_dict(),
         num_key_value_heads=config.num_attention_heads,
@@ -86,22 +53,6 @@ def build_reference_pair(config: MLAConfig, seed: int = 0, dtype=torch.float64):
     written = copy_reference_weights(ours, reference.state_dict().items())
     assert written == expected_parameter_names(ours)
     return reference, ours
-
-
-@torch.no_grad()
-def reference_logits(reference, input_ids: torch.Tensor) -> torch.Tensor:
-    """Logits of the Hugging Face reference model without its KV cache.
-
-    The attention-mask helper of ``transformers`` builds the causal mask with
-    ``torch.full(..., finfo(dtype).min)`` in the *default* dtype, which overflows
-    for a float64 model; the default dtype is therefore switched for the call.
-    """
-    previous = torch.get_default_dtype()
-    torch.set_default_dtype(next(reference.parameters()).dtype)
-    try:
-        return reference(input_ids, use_cache=False).logits
-    finally:
-        torch.set_default_dtype(previous)
 
 
 @pytest.fixture(scope="session")

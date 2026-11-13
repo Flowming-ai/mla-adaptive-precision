@@ -1,0 +1,83 @@
+# Shared set-up of the cluster pipelines (sourced, not executed).
+#
+# A pipeline is a list of *stages*.  Every stage runs in its own process with
+# its own log file and its exit code is recorded; a failing stage does not stop
+# the stages after it, because most of them are independent and the queue of
+# the GPU partition is hours long.  A stage that needs a file produced by an
+# earlier stage states so with `need`, and is skipped if the file is missing.
+#
+# A stage that finished with exit code 0 leaves a marker in done/<pipeline>/,
+# and is not run again: a job that is resubmitted after a time limit or a node
+# failure continues where the previous one stopped.  To repeat a stage, remove
+# its marker; FORCE=1 ignores all markers.
+#
+# `finish` ends a pipeline.  If stages failed or were skipped, it waits a
+# limited time for the file RETRY_<pipeline> (created by hand after the cause
+# was fixed and the code was synchronised) and then starts another pass, in
+# which only the unfinished stages run.
+ROOT=${MLAKV_ROOT:-/dpc/kuin0164/fangming/cosc738}
+PIPELINE=${PIPELINE:-$(basename "$0" .sh)}
+PASS=${PASS:-1}
+cd "$ROOT/repo" || exit 1
+export TRITON_CACHE_DIR=$ROOT/cache/triton
+export HF_HOME=$ROOT/cache/hf HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1
+export TOKENIZERS_PARALLELISM=false PYTHONUNBUFFERED=1
+PY=.venv/bin/python
+LOG=$ROOT/logs/${SLURM_JOB_NAME:-local}_${SLURM_JOB_ID:-0}
+DONE=$ROOT/done/$PIPELINE
+mkdir -p "$LOG" "$DONE"
+FAILED=""
+echo "pipeline $PIPELINE, pass $PASS, logs in $LOG"
+nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
+$PY -c "import torch, triton; print('torch', torch.__version__, 'triton', triton.__version__, 'cuda', torch.cuda.is_available())"
+
+stage() {  # stage <name> <command...>
+    local name=$1; shift
+    if [ -z "$FORCE" ] && [ -e "$DONE/$name" ]; then
+        echo "=== DONE  $name (finished earlier; remove $DONE/$name to repeat it)"
+        return 0
+    fi
+    echo "=== $(date '+%F %T') START $name: $*"
+    "$@" > "$LOG/$name.pass$PASS.log" 2>&1
+    local rc=$?
+    echo "=== $(date '+%F %T') END   $name rc=$rc"
+    echo "$name pass$PASS $rc" >> "$LOG/status.txt"
+    if [ $rc -eq 0 ]; then touch "$DONE/$name"; else FAILED="$FAILED $name"; fi
+    return 0
+}
+
+need() {  # need <file...>: succeeds only if all files exist
+    local f
+    for f in "$@"; do
+        if [ ! -e "$f" ]; then
+            echo "=== SKIP: required input $f is missing"
+            FAILED="$FAILED (skipped:$(basename "$f"))"
+            return 1
+        fi
+    done
+}
+
+finish() {  # summary; another pass over the unfinished stages if one is requested in time
+    echo "=== pass $PASS finished $(date '+%F %T')"
+    cat "$LOG/status.txt" 2>/dev/null
+    if [ -z "$FAILED" ]; then
+        echo "=== all stages finished"
+        exit 0
+    fi
+    echo "=== unfinished:$FAILED"
+    if [ "$PASS" -ge "${MAX_PASSES:-3}" ]; then
+        exit 1
+    fi
+    local wait_min=${RETRY_WAIT_MIN:-60} i
+    echo "=== waiting up to $wait_min min for $ROOT/RETRY_$PIPELINE"
+    for i in $(seq 1 $((wait_min * 2))); do
+        if [ -e "$ROOT/RETRY_$PIPELINE" ]; then
+            rm -f "$ROOT/RETRY_$PIPELINE"
+            export PIPELINE PASS=$((PASS + 1))
+            exec bash "$ROOT/repo/scripts/slurm/$PIPELINE.sh"
+        fi
+        sleep 30
+    done
+    echo "=== no retry was requested"
+    exit 1
+}

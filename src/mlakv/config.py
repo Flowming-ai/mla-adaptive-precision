@@ -117,13 +117,13 @@ class MLAConfig:
     # (De)serialisation
     # ------------------------------------------------------------------
     @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> "MLAConfig":
+    def from_dict(cls, raw: dict[str, Any]) -> MLAConfig:
         """Build a config from a Hugging Face style dict, ignoring unknown keys."""
         known = {f.name for f in dataclasses.fields(cls)}
         return cls(**{k: v for k, v in raw.items() if k in known})
 
     @classmethod
-    def from_json(cls, path: str | Path) -> "MLAConfig":
+    def from_json(cls, path: str | Path) -> MLAConfig:
         return cls.from_dict(json.loads(Path(path).read_text()))
 
     def to_dict(self) -> dict[str, Any]:

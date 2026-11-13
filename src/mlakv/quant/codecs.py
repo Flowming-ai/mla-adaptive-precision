@@ -73,7 +73,7 @@ def _grouped(x: torch.Tensor, group: int) -> torch.Tensor:
 
 def group_size_for(dim: int) -> int:
     """Group size used for a path of width ``dim``: 64, or the width itself if smaller."""
-    return GROUP if dim >= GROUP else dim
+    return min(GROUP, dim)
 
 
 class Stored(NamedTuple):
@@ -191,7 +191,7 @@ class NestedInt(Codec):
     group: int = GROUP
 
     def _group(self, dim: int) -> int:
-        return self.group if dim >= self.group else dim
+        return min(self.group, dim)
 
     def encode(self, x: torch.Tensor) -> Stored:
         g = self._group(x.shape[-1])
@@ -227,7 +227,7 @@ class AffineInt(Codec):
     scale_storage: torch.dtype = torch.bfloat16
 
     def _group(self, dim: int) -> int:
-        return self.group if dim >= self.group else dim
+        return min(self.group, dim)
 
     def encode(self, x: torch.Tensor) -> Stored:
         g = self._group(x.shape[-1])

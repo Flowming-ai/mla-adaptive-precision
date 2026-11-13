@@ -11,7 +11,7 @@ with the standard error of the mean paired difference.
 from __future__ import annotations
 
 import math
-from typing import Sequence
+from collections.abc import Sequence
 
 import torch
 

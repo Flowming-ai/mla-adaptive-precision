@@ -1,0 +1,306 @@
+\documentclass[conference]{IEEEtran}
+
+\IEEEoverridecommandlockouts
+
+% Preamble of the course template (COSC 738); unused packages were removed.
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{booktabs}
+\usepackage{url}
+\usepackage[letterpaper, top=1in, bottom=0.75in, left=0.75in, right=0.75in]{geometry}
+
+% Numbers and statements that still wait for an experiment are set in red.
+\newcommand{\pend}[1]{\textcolor{red}{#1}}
+\newcommand{\dc}{d_c}
+\newcommand{\dr}{d_r}
+
+\begin{document}
+
+\title{Adaptive Precision for the MLA Latent KV Cache}
+
+\author{
+Fangming Guo \\
+Department of Computer Science \\
+Khalifa University, Abu Dhabi, UAE
+}
+
+\maketitle
+
+\vspace{-1.9em}
+\begin{abstract}
+\noindent Multi-head latent attention (MLA) caches 576 numbers per token and layer
+instead of thousands, yet the cache still grows linearly with context and batch
+size. Existing MLA quantizers fix the precision before serving, so when the memory
+available to the cache shrinks, the engine can only queue or pre-empt requests.
+We study a cache whose precision follows a memory budget that changes during
+serving. Tokens are stored as nested 8/4/2-bit codes, so that lowering the
+precision of a stored page is a bit shift whose result is bit-identical to direct
+quantization; pages are demoted in place, without free memory, and read by GPU
+kernels that de-quantize in registers. A calibrated demotion ladder orders, per
+layer and separately for the content latent and the RoPE key, which precision to
+give up first, and an online controller walks it under pressure. On
+DeepSeek-V2-Lite, \pend{[main result: tail latency and loss increase of the
+adaptive cache versus exact-with-pre-emption and static allocations]}. Reading
+4-bit pages is 1.6$\times$ faster than reading exact pages beyond a crossover of
+about 32{,}000 cached tokens on a consumer GPU and \pend{[H200 figure]}; a
+demotion costs as much as a few cache reads.
+\end{abstract}
+\begin{IEEEkeywords}
+Multi-head latent attention, KV cache, quantization, LLM serving, GPU kernels,
+memory management
+\end{IEEEkeywords}
+
+\section{Introduction}
+The key--value (KV) cache of a decoder-only language model grows with every
+token of every sequence being served and bounds the batch size and context
+length a GPU can hold \cite{vllm}. Multi-head latent attention (MLA)
+\cite{deepseekv2} shrinks it at the architectural level: per token and layer it
+stores one \emph{content latent}, from which the keys and values of all heads are
+derived, and one \emph{RoPE key} that carries the position. For DeepSeek-V2-Lite
+this is $512+64$ numbers, 1{,}152~bytes in bfloat16; a 32{,}000-token sequence
+still occupies about 1~GB.
+
+Quantization reduces the cache further. For standard attention, KIVI
+\cite{kivi} stores 2- or 4-bit codes and keeps recent tokens exact; KVTuner
+\cite{kvtuner}, AsymKV \cite{asymkv} and MultiAlloc \cite{multialloc} choose
+layer-wise precisions offline. For MLA, SnapMLA \cite{snapmla} stores the content
+latent in FP8 and the RoPE key in bfloat16, and QuantMLA \cite{quantmla} reaches
+4-bit and 2-bit content with 4-bit RoPE keys through learned transformations.
+All of these fix the precision before serving. Yet the memory a server can give
+to the cache varies with concurrency and co-located work, and the pool can be
+resized at run time \cite{elastickv}. When the budget shrinks, a fixed-precision
+cache leaves the engine two options: queue new requests, or pre-empt running
+ones and recompute them later \cite{vllm}. ARKV \cite{arkv} changes token states
+at run time, but between bfloat16, FP8 and eviction, on a standard cache and
+without a low-precision read kernel.
+
+This paper asks whether the MLA cache can follow a changing budget by lowering
+the precision of what it already holds. We test four hypotheses.
+\textbf{H1:} at equal bytes the RoPE key needs more bits than the content latent,
+so the two paths should be budgeted separately.
+\textbf{H2:} layers differ enough in sensitivity that a calibrated per-layer
+allocation beats a uniform one.
+\textbf{H3:} under a fluctuating budget, on-demand demotion gives a lower tail
+latency than an exact cache that must pre-empt, at a smaller loss than a cache
+always stored at the precision the worst moment requires, after the cost of
+conversion is charged.
+\textbf{H4:} low-precision pages are read faster than exact pages only beyond a
+context length at which memory traffic dominates.
+
+The contributions are threefold. First, a mixed-precision latent cache built on
+\emph{nested} codes: demotion is a bit shift that is bit-identical to direct
+quantization, runs in place without free memory, and is served by portable GPU
+kernels. Second, a calibrated \emph{demotion ladder} whose plans are reachable
+from one another by lowering precision only, with separate budgets for the two
+cache paths, and an online controller that applies it. Third, an evaluation of
+quality, memory and latency against static allocations, existing MLA formats and
+pre-emption, including the cases in which adaptivity does not help.
+Fig.~\ref{fig:overview} summarizes the system.
+
+\begin{figure*}[t]
+\centering
+\fbox{\parbox[c][4.2cm][c]{0.96\textwidth}{\centering\pend{Fig.~1 (system overview) is drawn once the results are final.}}}
+\caption{\pend{System overview. (a) Latent cache: pages of 64 tokens per layer and
+path, stored as bfloat16 or nested 8/4/2-bit codes; a demotion rewrites a page in
+place and returns the tail of its block. (b) Control: a sensitivity table measured
+on calibration text is compiled into a demotion ladder; the controller walks it
+when the byte budget $B(t)$ is exceeded. (c) Read: one kernel per precision pair
+de-quantizes in registers and the splits of a sequence are merged exactly.}}
+\label{fig:overview}
+\end{figure*}
+
+\section{Methods}
+\subsection{Latent cache and absorbed attention}
+For hidden state $h_t$, MLA computes the content latent
+$c_t=\mathrm{RMSNorm}(W^{DKV}h_t)\in\mathbb{R}^{\dc}$ and the RoPE key
+$k^R_t=\mathrm{RoPE}(W^{KR}h_t)\in\mathbb{R}^{\dr}$. With the up-projections
+absorbed into the query and output sides \cite{deepseekv2}, head $i$ needs only
+these two cached vectors:
+\begin{equation}
+\begin{aligned}
+s_i(t,j)&=\tau\big[(W^{UK}_i)^{\!\top}q^{C}_{t,i}\big]^{\!\top}c_j+\tau\,(q^{R}_{t,i})^{\!\top}k^R_j,\\
+o_{t,i}&=W^{UV}_i\textstyle\sum_{j\le t}a_i(t,j)\,c_j ,
+\end{aligned}
+\label{eq:absorbed}
+\end{equation}
+with $a_i=\mathrm{softmax}_j\,s_i$ and temperature $\tau$. The public reference
+implementation instead caches decompressed per-head keys and values (5{,}120
+numbers per token and layer for DeepSeek-V2-Lite). We re-implemented the model so
+that attention reads only $(c,k^R)$; its logits are bit-identical to the reference
+once the reference's float32 intermediate steps are repeated, and the absorbed
+and decompressed forms agree to $10^{-13}$ in float64.
+
+\subsection{Nested codes}
+A page is stored exactly or as $b$-bit codes, $b\in\{8,4,2\}$, with one float16
+range $s=\max|x|$ per token and group of $g$ coordinates:
+\begin{equation}
+\begin{aligned}
+u_b&=\mathrm{clamp}\big(\lfloor (x/s+1)\,2^{b-1}\rfloor,\,0,\,2^b-1\big),\\
+\hat{x}_b&=(2u_b+1-2^b)\,s/2^b .
+\end{aligned}
+\label{eq:code}
+\end{equation}
+This mid-rise quantizer is \emph{nested}: $u_{b-k}=\lfloor u_b/2^k\rfloor$.
+Lowering the precision of stored tokens therefore needs neither the original
+values nor a new scale, and the result equals direct quantization at the lower
+precision bit for bit. A token's stored value depends only on its current bit
+width, not on the history of budget changes, which also makes the cache exactly
+simulable (Sec.~\ref{sec:setup}). The price is a range shared by all bit widths.
+We consider $g=64$ (eight scales per content latent, as in \cite{quantmla}) and
+$g=\dc$ (one scale); the RoPE key always has one.
+
+\subsection{Paged cache with in-place demotion}
+The cache is one byte arena on the GPU. A page holds 64 consecutive tokens of
+one sequence, layer and path; its size is a power of two (64/32/16/8~KiB for the
+content path at 16/8/4/2~bits), so a buddy allocator \cite{knowlton} serves all
+sizes without internal fragmentation and counts the live bytes that the budget
+$B(t)$ constrains. A demotion overwrites the beginning of the page's own block
+with the smaller representation and returns the tail of the block. One warp
+walks the page token by token, and the destination of a token never reaches the
+source of the next one, so the overwrite is safe. Pages never move and a
+demotion needs no free memory, which matters precisely when the cache is full.
+The page that receives new tokens is always exact.
+
+\subsection{Read kernels}
+A decode step evaluates \eqref{eq:absorbed} for one query per head against all
+cached tokens. We wrote the kernels in Triton \cite{triton}, one specialized
+variant per precision pair (content bits, RoPE bits). Each sequence is cut into
+runs of equal precision and splits of a few pages; a split is processed by one
+GPU program with an online softmax \cite{onlinesoftmax}, and the partial results
+of a sequence are merged exactly, as in split-KV decoding
+\cite{flashattention,flashmla}. Codes are de-quantized in registers. A byte holds
+$8/b$ neighbouring codes; rather than re-ordering them, the kernel treats each bit
+field as a \emph{stream} over a strided subset of coordinates and takes the dot
+products stream by stream. With one scale per token the multiplication by the
+scale is \emph{folded} from the token tile onto the score tile, which removes one
+multiply per cached number.
+
+\subsection{Calibration, static optimum and demotion ladder}
+For every item $(\ell,p)$, layer $\ell$ and path $p\in\{\text{content, RoPE}\}$,
+and every reduced bit width $b$ we measure the loss increase
+$\Delta_{\ell,p}(b)$ on calibration text when only that item is stored at $b$
+bits. Differences are paired per token, and allocation uses the upper confidence
+bound $\max(\Delta,0)+2\,\mathrm{SE}$ so that a step that was not shown to be
+harmless is not treated as free. Assuming additivity (which we check on mixed
+plans), the best \emph{static} plan for a bytes-per-token budget is a
+multiple-choice knapsack that we solve exactly by dynamic programming; this is
+the strongest form of the layer-wise allocations of \cite{kvtuner,multialloc}.
+An online controller cannot use these optima: moving between the optima of two
+budgets may require raising the precision of an item, which is impossible for
+stored tokens. We therefore order all single demotion steps by loss increase per
+byte saved, on the lower convex hull of each item's size--loss curve. The plans
+along this \emph{demotion ladder} are nested, and on convex curves they coincide
+with the static optima.
+
+\subsection{Online controller}
+The controller keeps one integer, the number of ladder rungs in force. The page
+being written, the two pages before it and the first page of a sequence
+\cite{streamingllm} are never touched. Before a token is written, pages that
+left this window are stored with the current plan. If an allocation would exceed
+97\% of $B(t)$, further rungs are applied, each lowering one item for all
+eligible pages of all sequences, until usage is below 90\% or a configured floor
+is reached; only then does the engine fall back to queueing and pre-emption.
+Stored pages cannot regain bits, but once usage has stayed below 75\% of the
+budget for 64 steps, new pages are written exactly again (hysteresis).
+
+\subsection{Experimental setup}
+\label{sec:setup}
+\textbf{Models.} DeepSeek-V2-Lite \cite{deepseekv2} (15.7~B parameters, 27
+layers, 16 heads, $\dc=512$, $\dr=64$; bfloat16 weights) and a 91~M-parameter
+MLA model that we train on WikiText-103 so that the pipeline can be reproduced on
+a 16~GB GPU.
+\textbf{Data.} WikiText-103 \cite{wikitext}: training split for calibration,
+test split for all perplexities and for the serving requests; LongBench-E
+\cite{longbench}, seven English tasks, 15 samples per task and length bucket.
+\textbf{Baselines.} The exact cache; uniform nested precisions; the exact static
+optimum; the cache format of SnapMLA (per-token FP8 content, bfloat16 RoPE); the
+quantizer and protection policy of QuantMLA (per-token asymmetric affine codes in
+groups of 64, four sink and 128 recent tokens exact) without its learned
+transformations, whose code is not public. For memory pressure, every policy uses
+the same engine, in which a fixed-precision cache queues and pre-empts the most
+recently admitted request \cite{vllm}.
+\textbf{Serving.} Requests are prompts of 2{,}048--8{,}192 tokens cut from test
+text; the true continuation is fed back token by token, so each of the 128
+generated tokens has a latency and a loss. Arrivals are Poisson at 80\% of the
+measured capacity of the unconstrained exact cache; the budget alternates between
+a level that holds a full batch in bfloat16 and 35\% of it. Clocks advance by
+measured durations, including conversions.
+\textbf{Two routes that agree.} Quality is measured either by executing the
+engine or by a one-pass teacher-forced forward in which every query reads the
+version of each earlier token that it would have seen; the two give identical
+per-token losses in float64, and the GPU cache is bit-identical in storage to its
+reference implementation (114 tests).
+\textbf{Hardware and software.} NVIDIA H200 (141~GB) and RTX~5060~Ti (16~GB);
+PyTorch~2.11, Triton~3.6.
+
+\section{Results}
+\subsection{Quality at fixed precision (H1, H2)}
+\pend{Loss increase on WikiText-103 test versus bytes per token for uniform
+plans, the static optimum, the ladder and the baseline formats; per-layer
+sensitivity; LongBench-E by length bucket. Pending: runs on DeepSeek-V2-Lite.}
+
+\subsection{Read latency and cost of demotion (H4)}
+Fig.~\ref{fig:latency} shows the latency of one cache read for one layer with
+the widths of DeepSeek-V2-Lite on the RTX~5060~Ti. With one scale per token,
+4-bit pages are read faster than exact pages once the batch holds more than
+about 32{,}000 cached tokens, and \pend{1.64}$\times$ faster at one million
+(\pend{1.99}~ms versus \pend{3.27}~ms). Below the crossover the exact cache is
+faster by up to \pend{60\%}, because a mixed-precision read needs one more kernel
+launch. With eight scales per token the product with the scale is formed per
+element and low-precision reads are not faster on this GPU. \pend{H200 results.}
+Demoting one layer of eight 16K-token sequences in place takes
+\pend{1.5--2.4}~ms, of which \pend{0.1--0.5}~ms is the kernel; this equals
+\pend{four to five} reads of that layer.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{../figures/kernel_latency_rtx5060ti.pdf}
+\caption{Latency of one cache read (one layer, 16 heads, $\dc=512$, $\dr=64$;
+RTX~5060~Ti; median of 40 runs). (a) Absolute latency for a batch of eight
+sequences. (b), (c) Latency relative to the exact cache versus the number of
+cached tokens in the batch, for one scale per token and for one scale per 64
+coordinates.}
+\label{fig:latency}
+\end{figure*}
+
+\subsection{Serving under a changing budget (H3)}
+\pend{Inter-token latency (p50/p95/p99), time to first token, pre-emptions and
+loss increase for the exact cache, static plans and the adaptive controller under
+the dip and random-walk budget traces, three seeds. Pending.}
+
+\subsection{Ablations}
+\pend{Ladder without sensitivities; no separate RoPE budget; no hysteresis; scale
+granularity; protected window. Pending.}
+
+\section{Discussion}
+\subsection{Principal findings}
+\pend{To be written from the results.}
+
+\subsection{Error analysis}
+\pend{Which tasks and layers fail first; where the additive model mispredicts;
+cases in which adaptivity loses to a static plan.}
+
+\subsection{Limitations}
+First, the engine is a single-GPU research engine without CUDA graphs; absolute
+latencies carry launch overhead that a production engine avoids, although all
+policies pay it equally. Second, the budget constrains bytes in use; returning
+physical memory to another tenant needs a mechanism such as \cite{elastickv}.
+Third, workloads are generated from public text rather than production traces.
+Fourth, the learned transformations of QuantMLA are not reproduced; they would
+improve the low-bit levels of every policy and are orthogonal to deciding when
+and where to spend bits. Fifth, results are for one MLA model family at 16
+heads; models with more heads spend more arithmetic per cached byte.
+
+\section{Conclusion}
+\pend{To be written from the results.}
+
+\clearpage
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}

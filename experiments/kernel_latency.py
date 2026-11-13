@@ -16,6 +16,7 @@ import torch
 from mlakv.bench.kernel_latency import measure_dense_torch, measure_read, one_layer_config
 from mlakv.config import deepseek_v2_lite
 from mlakv.utils.env import gpu_tag, write_environment
+from mlakv.utils.run import RESULTS
 
 # (content bits, RoPE bits).  (8, 16) has the byte count of SnapMLA's layout
 # (8-bit content, bfloat16 RoPE key); (4, 4) that of QuantMLA's C4R4.
@@ -43,7 +44,7 @@ def main() -> None:
 
     pairs = DEFAULT_PAIRS if args.pairs is None else [tuple(map(int, p.split(","))) for p in args.pairs]
     config = one_layer_config(deepseek_v2_lite())
-    out = args.out or Path("results") / f"kernel_latency_{gpu_tag()}{args.tag}.csv"
+    out = args.out or RESULTS / f"kernel_latency_{gpu_tag()}{args.tag}.csv"
     out.parent.mkdir(parents=True, exist_ok=True)
     write_environment(out.with_name(out.stem + "_env.json"))
     free_gib = torch.cuda.mem_get_info()[0] / 2**30

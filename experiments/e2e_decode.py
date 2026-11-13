@@ -20,6 +20,7 @@ import torch
 
 from mlakv.cache.arena import ArenaCache
 from mlakv.eval.generate import PlanRule
+from mlakv.kernels.warmup import warm_kernels
 from mlakv.policy.plan import Plan
 from mlakv.utils.env import gpu_tag
 from mlakv.utils.run import RESULTS, geometry_of, load_model, model_tag, write_rows
@@ -85,6 +86,8 @@ def main() -> None:
 
     model, _ = load_model(args.model)
     geometry = geometry_of(model.config, args.content_group)
+    warm_kernels(model.config, page_size=args.page_size, split_pages=args.split_pages,
+                 content_group=geometry.content_group, verbose=True)
     per_token = Plan.uniform(model.config.num_hidden_layers).bytes_per_token(geometry)
     free = torch.cuda.mem_get_info()[0] / 2**30
     limit = args.max_cache_gib if args.max_cache_gib is not None else 0.6 * free

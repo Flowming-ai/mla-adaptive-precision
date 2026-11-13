@@ -144,3 +144,33 @@ def test_table_round_trip(tmp_path):
     again = SensitivityTable.load(tmp_path / "t.json")
     assert again.delta == table.delta and again.meta == table.meta
     assert again.stderr[(0, "c", 4)] == 1e-4
+
+
+def test_conservative_table_charges_uncertainty():
+    """Noise-level entries are not free: the allocators see mean + z * stderr."""
+    t = SensitivityTable(2)
+    for layer in range(2):
+        for path in ("c", "r"):
+            t.delta.update({(layer, path, 8): -1e-5, (layer, path, 4): 2e-5, (layer, path, 2): -3e-5})
+            t.stderr.update({(layer, path, 8): 1e-4, (layer, path, 4): 2e-4, (layer, path, 2): 9e-4})
+    t.delta[(1, "c", 2)], t.stderr[(1, "c", 2)] = 0.05, 1e-3  # one clearly harmful step
+    cons = t.conservative(2.0)
+    assert cons.loss(0, "c", 8) == pytest.approx(2e-4) and cons.loss(0, "c", 4) == pytest.approx(4.2e-4)
+    assert cons.loss(0, "c", 2) == pytest.approx(1.8e-3)  # max(0, -3e-5) + 2 * 9e-4
+    assert cons.meta["conservative_z"] == 2.0
+    # With raw means the first steps look free, and the noisy items jump over the
+    # 4-bit level straight to 2 bits (their noisy 2-bit estimate is not above the 4-bit one) ...
+    raw = demotion_ladder(t, GEO)
+    assert any(s.dloss == 0 for s in raw)
+    assert any(s.from_bits == 8 and s.to_bits == 2 for s in raw)
+    # ... with the conservative table every step costs something and no level is skipped.
+    safe = demotion_ladder(t, GEO, z=2.0)
+    assert all(s.dloss > 0 for s in safe)
+    assert all((s.from_bits, s.to_bits) in ((16, 8), (8, 4), (4, 2)) for s in safe)
+    # the clearly harmful step comes last either way
+    assert (safe[-1].layer, safe[-1].path, safe[-1].to_bits) == (1, "c", 2)
+    # at equal uncertainty the content path (more bytes saved) is lowered before the RoPE path
+    first_c = next(i for i, s in enumerate(safe) if s.path == "c")
+    first_r = next(i for i, s in enumerate(safe) if s.path == "r")
+    assert first_c < first_r
+    assert optimal_static_plan(t, GEO, 1200, z=2.0).bytes_per_token(GEO) <= 1200

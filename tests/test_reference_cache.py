@@ -17,7 +17,7 @@ import torch
 
 from mlakv.cache.reference import ReferenceCache
 from mlakv.quant.codecs import BF16, I2, I4, I8, AffineInt
-from mlakv.quant.readspec import StaticReadSpec, uniform_spec
+from mlakv.quant.readspec import uniform_spec
 
 TOL = 1e-9
 PAGE = 8  # small pages so that a 60-token test sequence spans several of them
@@ -136,8 +136,8 @@ def test_demotion_history_does_not_matter(tiny_model):
         tiny_model.step(ids, pos, cache)
         for codec in path_through:
             for layer in range(tiny_model.config.num_hidden_layers):
-                cache.set_page_codec(0, layer, "c", range(0, 4), codec)
-                cache.set_page_codec(0, layer, "r", range(0, 4), codec)
+                cache.set_page_codec(0, layer, "c", range(4), codec)
+                cache.set_page_codec(0, layer, "r", range(4), codec)
         results.append(tiny_model.step(nxt, nxt_pos, cache))
     assert torch.equal(results[0], results[1])
 

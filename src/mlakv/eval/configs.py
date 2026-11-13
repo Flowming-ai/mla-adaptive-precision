@@ -34,8 +34,8 @@ Families
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Callable, Sequence
 
 import torch
 
@@ -108,11 +108,18 @@ def build_configs(
     table: SensitivityTable | None = None,
     *,
     recent_pages: int = 2,
-    sink_pages: int = 0,
+    sink_pages: int = 1,
     page_size: int = 64,
     names: Sequence[str] | None = None,
+    z: float = 2.0,
 ) -> dict[str, CacheConfig]:
-    """All configurations (or those listed in ``names``), keyed by name."""
+    """All configurations (or those listed in ``names``), keyed by name.
+
+    ``recent_pages`` / ``sink_pages`` define the protected window of our cache
+    (default: the page being written, the two pages before it and the first
+    page of the sequence stay exact).  ``z`` is the confidence multiplier of the
+    sensitivity table used by the layer-wise plans.
+    """
     d_c, d_r = geometry.d_c, geometry.d_r
     kw = dict(geometry=geometry, recent_pages=recent_pages, sink_pages=sink_pages, page_size=page_size)
     configs: dict[str, CacheConfig] = {}
@@ -123,9 +130,12 @@ def build_configs(
     add(_plan_config("bf16", "exact", Plan.uniform(num_layers), **kw))
     for c, r in UNIFORM:
         add(_plan_config(f"C{c}R{r}", "uniform", Plan.uniform(num_layers, c, r), **kw))
-        # ablation: no protected window at all (only the page being written is exact)
-        nokw = dict(kw, recent_pages=0)
-        add(_plan_config(f"C{c}R{r}-nowindow", "ablation", Plan.uniform(num_layers, c, r), **nokw))
+    # Ablations of the protected window on three representative precisions:
+    # no window at all (only the page being written is exact), and no sink page.
+    for c, r in ((8, 8), (4, 4), (2, 4)):
+        plan = Plan.uniform(num_layers, c, r)
+        add(_plan_config(f"C{c}R{r}-nowindow", "ablation", plan, **dict(kw, recent_pages=0, sink_pages=0)))
+        add(_plan_config(f"C{c}R{r}-nosink", "ablation", plan, **dict(kw, sink_pages=0)))
 
     # ---- baselines with their own codecs and token-granular protection ----
     add(_token_config("snapmla", num_layers, FP8, BF16, window=1, sink=0, d_c=d_c, d_r=d_r))
@@ -137,13 +147,14 @@ def build_configs(
 
     # ---- layer-wise plans at the byte budgets of the uniform configurations ----
     if table is not None:
-        ladder = demotion_ladder(table, geometry)
+        ladder = demotion_ladder(table, geometry, z=z)
         flat = uniform_ladder(num_layers, geometry)
         joint = uniform_ladder(num_layers, geometry, joint_paths=True)
         for c, r in UNIFORM:
             ref = f"C{c}R{r}"
             budget = configs[ref].bytes_per_token
-            add(_plan_config(f"opt@{ref}", "layerwise", optimal_static_plan(table, geometry, budget), **kw))
+            add(_plan_config(f"opt@{ref}", "layerwise",
+                             optimal_static_plan(table, geometry, budget, z=z), **kw))
             add(_plan_config(f"ladder@{ref}", "layerwise",
                              ladder_plan_for_budget(ladder, num_layers, geometry, budget), **kw))
             add(_plan_config(f"flat-ladder@{ref}", "ablation",

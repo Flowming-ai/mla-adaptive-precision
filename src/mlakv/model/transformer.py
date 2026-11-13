@@ -24,7 +24,8 @@ same non-attention code, they only differ in how a layer reads the past:
 
 from __future__ import annotations
 
-from typing import Protocol, Sequence
+from collections.abc import Sequence
+from typing import Protocol
 
 import torch
 from torch import nn
