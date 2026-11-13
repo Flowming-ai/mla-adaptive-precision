@@ -23,3 +23,17 @@ with random weights and compares its logits with our own implementation in
 `src/mlakv/model/` (see `tests/test_model_equivalence.py`). Our implementation
 was written by reading these files; `docs/THIRD_PARTY.md` lists, class by class,
 what was re-implemented, what was changed and why.
+
+## `longbench/`
+
+| File | Source |
+|---|---|
+| `dataset2prompt.json`, `dataset2maxlen.json` | https://github.com/THUDM/LongBench, commit `2e00731f8d0bff23dc4325161044d0ed8af94c1e`, `LongBench/config/` |
+| `metrics.py`, `eval.py`, `pred.py` | same commit, `LongBench/` |
+
+License: MIT ("Copyright (c) 2023 THU-KEG & Zhipu AI"). The two JSON files are
+read at run time by `src/mlakv/data/longbench.py` (prompt templates and
+generation limits). The three Python files are kept as the reference our
+re-implemented English metrics follow; they are not imported, because
+`metrics.py` requires `jieba`, `fuzzywuzzy` and `rouge` for tasks that are not
+used here. The benchmark data itself is downloaded by `scripts/download.py`.
