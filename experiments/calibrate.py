@@ -10,6 +10,11 @@ test split is touched here.  Outputs (under ``results/``):
 * ``additivity_<model>_g<G>.csv``     predicted vs measured loss of mixed plans
 * ``ladder_<model>_g<G>.csv``         the demotion ladder derived from the table
 
+The measurement is deterministic.  If a table measured with the same settings
+is already there, it is loaded instead of measured again (``--fresh`` forces a
+new measurement), and only the files derived from it are written: they depend
+on how the allocators read the table, the table does not.
+
 Example::
 
     python experiments/calibrate.py --model models/DeepSeek-V2-Lite --windows 16
@@ -23,6 +28,7 @@ from mlakv.calib.sensitivity import check_additivity, measure_sensitivity, rando
 from mlakv.data.text import token_windows, tokenized_articles
 from mlakv.policy.plan import (
     ESTIMATORS,
+    SensitivityTable,
     allocation_table,
     demotion_ladder,
     ladder_profile,
@@ -48,6 +54,7 @@ def main() -> None:
     ap.add_argument("--additivity-plans", type=int, default=24)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--tag", default="", help="appended to the names of the output files")
+    ap.add_argument("--fresh", action="store_true", help="measure the table even if it exists")
     args = ap.parse_args()
 
     model, tokenizer = load_model(args.model)
@@ -61,13 +68,28 @@ def main() -> None:
     kw = dict(recent_pages=args.recent_pages, sink_pages=args.sink_pages,
               page_size=args.page_size, skip_first=skip)
 
-    table = measure_sensitivity(model, calib, geometry, progress=True, **kw)
-    table.meta.update({"model": args.model, "windows": args.windows, "length": args.length,
-                       "split": "wikitext-103 train", "seed": args.seed,
-                       "latent_basis": model.latent_basis_meta,
-                       "codes": "tread" if geometry.tread else "rise"})
     tag = f"{model_tag(args.model)}_g{geometry.content_group}{args.tag}"
-    table.save(RESULTS / f"sensitivity_{tag}.json")
+    table_path = RESULTS / f"sensitivity_{tag}.json"
+    # Everything that determines the measurement; an existing table is reused
+    # only if all of it agrees.
+    settings = {"model": args.model, "windows": args.windows, "length": args.length,
+                "split": "wikitext-103 train", "seed": args.seed, "articles": args.articles,
+                "latent_basis": model.latent_basis_meta, "codes": "tread" if geometry.tread else "rise",
+                "content_group": geometry.content_group, "recent_pages": args.recent_pages,
+                "sink_pages": args.sink_pages, "page_size": args.page_size, "skip_first": skip,
+                "reference": "null read"}
+    table = None
+    if table_path.exists() and not args.fresh:
+        previous = SensitivityTable.load(table_path)
+        # (Tables written before the number of articles was recorded used the default.)
+        recorded = {"articles": ap.get_default("articles"), **previous.meta}
+        if previous.level and all(recorded.get(k) == v for k, v in settings.items()):
+            table = previous
+            print(f"table {table_path.name} was measured with these settings: loaded, not measured again")
+    if table is None:
+        table = measure_sensitivity(model, calib, geometry, progress=True, **kw)
+        table.meta.update(settings)
+        table.save(table_path)
 
     # What was measured and what the allocators make of it, entry by entry.
     used = allocation_table(table, args.estimator)
