@@ -38,6 +38,7 @@ written for this project. Files copied from elsewhere are only in
 | File | Purpose |
 |---|---|
 | `quant/codecs.py` | `NestedInt` (ours: nested mid-rise 8/4/2-bit codes), `Exact`, `FP8E4M3` (SnapMLA's format), `AffineInt` (QuantMLA's quantiser); byte accounting; byte packing shared with the kernels. |
+| `quant/candidates.py` | The storage-format candidates of the design study by name (rounding rule, group size, basis); used by `codec_study.py` and `attention_shift.py`. |
 | `quant/readspec.py` | Read specifications for the simulated forward: which stored version of a token a query reads (page-window and token-window protection). |
 
 ### Cache (`cache/`)
@@ -97,6 +98,7 @@ written for this project. Files copied from elsewhere are only in
 | `e2e_decode.py` | `results/e2e_decode_<model>_<gpu>.csv`: full decode-step latency (median, 95th percentile), and in a second, synchronised timing the share of the cache read; optionally profiler traces of three decode steps in `results/traces/` (Chrome trace and per-operation summary), recorded after all timings. |
 | `calibrate.py` | `results/sensitivity_*.json`, `ladder_*.csv`, `additivity_*.csv`. |
 | `codec_study.py` | `results/codec_study_<model>.csv`, `..._latents.csv`: design study of the storage format in simulation - rounding rule, group size and basis of the content latent; statistics of the latents per layer. |
+| `attention_shift.py` | `results/attention_shift_<model>.csv`: what a candidate format does to the attention of each layer (divergence of the attention distribution, attention mass moved to or from the quantised tokens, change of the layer output). |
 | `static_quality.py` | `results/static_quality_*.csv`: perplexity of every fixed configuration on WikiText-103 test. |
 | `longbench_eval.py` | `results/longbench_*.csv` and predictions; continues an interrupted run. |
 | `serving.py` | `results/serving_*.csv`, timelines and per-token data: the dynamic experiment; saves after every run and continues an interrupted experiment. |

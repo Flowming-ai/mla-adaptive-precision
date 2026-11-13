@@ -52,141 +52,16 @@ from __future__ import annotations
 import argparse
 import time
 import traceback
-from dataclasses import dataclass
 
 import torch
 
 from mlakv.data.text import token_windows, tokenized_articles
 from mlakv.eval.ppl import compare, window_losses
 from mlakv.model.basis import hadamard_rotation
-from mlakv.quant.codecs import AffineInt, Codec, InBasis, NestedInt, _grouped, _round_to, _work
+from mlakv.quant.candidates import CONTENT, ROPE, content_codec, one_scale_per_token, rope_codec
+from mlakv.quant.codecs import Codec, NestedInt
 from mlakv.quant.readspec import StaticReadSpec
 from mlakv.utils.run import RESULTS, load_model, model_tag, write_rows
-
-# Nested mid-tread codes.  With M = 127, 7, 1 the unsigned code is u = q + M;
-# u_4 = u_8 // 17 and u_2 = u_4 // 5 = u_8 // 85.
-_TREAD_MAX = {8: 127, 4: 7, 2: 1}
-_TREAD_STEP = {8: 1, 4: 17, 2: 85}  # one code step in units of the 8-bit step
-
-
-@dataclass(frozen=True)
-class NestedTread(Codec):
-    """Symmetric mid-tread quantiser with 255, 15 or 3 levels and nested cells.
-
-    The stored scale is the 8-bit step ``sigma = max|x| / 127`` of a group
-    (float16).  The 8-bit code is ``q_8 = round(x / sigma)`` in ``[-127, 127]``;
-    a coarser code is the rounded quotient ``q_4 = round(q_8 / 17)``,
-    ``q_2 = round(q_4 / 5)``, which on the unsigned code ``u = q + M`` is a plain
-    integer division.  The value read back is ``q_b * step_b * sigma``.
-    """
-
-    name: str = "t8"
-    bits: int = 8
-    group: int = 64
-
-    def _group(self, dim: int) -> int:
-        return min(self.group, dim)
-
-    def qdq(self, x: torch.Tensor) -> torch.Tensor:
-        g = self._group(x.shape[-1])
-        xg = _grouped(_work(x), g)
-        sigma = _round_to((xg.abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-8), torch.float16)
-        u8 = torch.floor(xg / sigma + 0.5).clamp_(-127, 127) + 127
-        u = torch.div(u8, _TREAD_STEP[self.bits], rounding_mode="floor")
-        step = _round_to(sigma * float(_TREAD_STEP[self.bits]), torch.float16)
-        return ((u - _TREAD_MAX[self.bits]) * step).reshape(x.shape).to(x.dtype)
-
-    def metadata_bytes(self, dim: int) -> int:
-        return (dim // self._group(dim)) * 2  # one float16 scale per group
-
-
-@dataclass(frozen=True)
-class NestedRange(Codec):
-    """Mid-rise codes over the range ``[min, max]`` of every group (float16 each).
-
-    ``u = clamp(floor((x - min) / (max - min) * 2^b), 0, 2^b - 1)`` and
-    ``x^ = min + (u + 1/2) (max - min) / 2^b``.  The codes are nested by bit
-    shifts exactly like the symmetric mid-rise codes; the range costs a second
-    stored number per group.
-    """
-
-    name: str = "r8"
-    bits: int = 8
-    group: int = 64
-
-    def _group(self, dim: int) -> int:
-        return min(self.group, dim)
-
-    def qdq(self, x: torch.Tensor) -> torch.Tensor:
-        xg = _grouped(_work(x), self._group(x.shape[-1]))
-        lo = _round_to(xg.amin(dim=-1, keepdim=True), torch.float16)
-        hi = _round_to(xg.amax(dim=-1, keepdim=True), torch.float16)
-        width = (hi - lo).clamp(min=1e-6)
-        levels = float(1 << self.bits)
-        u = torch.floor((xg - lo) / width * levels).clamp_(0, levels - 1)
-        return (lo + (u + 0.5) * width / levels).reshape(x.shape).to(x.dtype)
-
-    def metadata_bytes(self, dim: int) -> int:
-        return (dim // self._group(dim)) * 4  # two float16 numbers per group
-
-
-def base_codec(rule: str, bits: int, group: int) -> Codec:
-    if rule == "rise":
-        return NestedInt(f"i{bits}", bits, group)
-    if rule == "arise":
-        return NestedRange(f"r{bits}", bits, group)
-    if rule == "tread":
-        return NestedTread(f"t{bits}", bits, group)
-    if rule == "affine":
-        return AffineInt(f"a{bits}", bits, group)
-    raise ValueError(rule)
-
-
-def content_codec(name: str, rms: torch.Tensor, rotation: torch.Tensor) -> Codec:
-    """Codec of one layer for a candidate name such as ``tread4.g512.had``."""
-    parts = name.split(".")
-    rule, bits = parts[0].rstrip("0123456789"), int(parts[0].lstrip("abcdefghijklmnopqrstuvwxyz"))
-    group = int(parts[1][1:])
-    inner = base_codec(rule, bits, group)
-    basis = parts[2] if len(parts) > 2 else None
-    if basis is None:
-        return inner
-    eye = torch.eye(rms.numel(), device=rms.device)
-    if basis == "eq":
-        fwd, inv = torch.diag(1.0 / rms), torch.diag(rms)
-    elif basis == "had":
-        fwd, inv = rotation, rotation.T
-    elif basis == "eqhad":
-        fwd, inv = rotation @ torch.diag(1.0 / rms), torch.diag(rms) @ rotation.T
-    else:
-        raise ValueError(basis)
-    assert torch.allclose(fwd @ inv, eye, atol=1e-4)
-    return InBasis(name, bits, inner, fwd, inv)
-
-
-CONTENT = [f"{rule}{bits}.g{group}{basis}"
-           for bits in (4, 2)
-           for rule, group, basis in (
-               ("rise", 512, ""), ("rise", 64, ""), ("tread", 512, ""), ("tread", 64, ""),
-               ("affine", 64, ""), ("rise", 512, ".eq"), ("tread", 512, ".eq"),
-               ("rise", 512, ".had"), ("rise", 64, ".had"), ("tread", 512, ".had"),
-               ("tread", 64, ".had"), ("rise", 512, ".eqhad"))]
-CONTENT += ["tread8.g512", "rise8.g512.had"]
-ROPE = [f"R:{rule}{bits}{rest}" for bits in (4, 2)
-        for rule, rest in (("rise", ""), ("tread", ""), ("affine", ""), ("rise", ".eq"), ("tread", ".eq"),
-                           ("arise", ""), ("rise", ".g16"), ("tread", ".g16"), ("arise", ".g16"))]
-
-
-def rope_codec(name: str, plane_rms: torch.Tensor, d_r: int) -> Codec:
-    """Codec of one layer for a RoPE candidate such as ``R:tread4.eq`` or ``R:arise4.g16``."""
-    parts = name[2:].split(".")
-    rule, bits = parts[0].rstrip("0123456789"), int(parts[0].lstrip("abcdefghijklmnopqrstuvwxyz"))
-    group = next((int(x[1:]) for x in parts[1:] if x.startswith("g")), d_r)
-    inner = base_codec(rule, bits, min(group, d_r))
-    if "eq" not in parts[1:]:
-        return inner
-    scale = torch.cat([plane_rms, plane_rms])  # plane i consists of coordinates i and i + d_r / 2
-    return InBasis(name, bits, inner, torch.diag(1.0 / scale), torch.diag(scale))
 
 
 class Probe(StaticReadSpec):
@@ -244,13 +119,10 @@ def main() -> None:
     L, d_c, d_r = cfg.num_hidden_layers, cfg.kv_lora_rank, cfg.qk_rope_head_dim
     tag = f"{model_tag(args.model)}{args.tag}"
 
-    def group_fix(name: str) -> str:  # "g512" means one range per token whatever the width
-        return name.replace(".g512", f".g{d_c}")
-
-    content = [group_fix(n) for n in CONTENT]
+    content = [one_scale_per_token(n, d_c) for n in CONTENT]
     rope = list(ROPE)
     if args.candidates is not None:
-        content = [n for n in map(group_fix, args.candidates) if not n.startswith("R:")]
+        content = [one_scale_per_token(n, d_c) for n in args.candidates if not n.startswith("R:")]
         rope = [n for n in args.candidates if n.startswith("R:")]
 
     # ---- 1. latents of calibration text: statistics and quantisation error ----
