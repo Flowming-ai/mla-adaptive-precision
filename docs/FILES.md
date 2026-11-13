@@ -98,7 +98,7 @@ written for this project. Files copied from elsewhere are only in
 | `static_quality.py` | `results/static_quality_*.csv`: perplexity of every fixed configuration on WikiText-103 test. |
 | `longbench_eval.py` | `results/longbench_*.csv` and predictions; continues an interrupted run. |
 | `serving.py` | `results/serving_*.csv`, timelines and per-token data: the dynamic experiment; saves after every run and continues an interrupted experiment. |
-| `make_figures.py` | Every figure of the report from the files above; it draws a figure for each result file it finds (kernel latency and conversion cost per GPU, static quality per model, serving per model and budget trace). |
+| `make_figures.py` | Every figure of the report from the files above; it draws the system overview (a schematic) and a figure for each result file it finds (kernel latency and conversion cost per GPU, static quality per model, serving per model and budget trace). |
 
 ## `scripts/`
 

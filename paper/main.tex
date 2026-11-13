@@ -104,13 +104,14 @@ Fig.~\ref{fig:overview} summarizes the system.
 
 \begin{figure*}[t]
 \centering
-\fbox{\parbox[c][4.2cm][c]{0.96\textwidth}{\centering\pend{Fig.~1 (system overview) is drawn once the results are final.}}}
-\caption{\pend{System overview. (a) Latent cache: pages of 64 tokens per layer and
-path, stored as bfloat16 or nested 8/4/2-bit codes; a demotion rewrites a page in
-place and returns the tail of its block. (b) Control: a sensitivity table measured
-on calibration text is compiled into a demotion ladder; the controller walks it
-when the byte budget $B(t)$ is exceeded. (c) Read: one kernel per precision pair
-de-quantizes in registers and the splits of a sequence are merged exactly.}}
+\includegraphics[width=\textwidth]{../figures/overview.pdf}
+\caption{System overview. (a) Latent cache: pages of 64 tokens per sequence, layer
+and path, stored as bfloat16 or as nested 8/4/2-bit codes; a demotion rewrites a
+page in place and frees the tail of its block. (b) Control: sensitivities measured
+on calibration text are compiled into a demotion ladder; the controller applies
+further rungs when the byte budget $B(t)$ is exceeded and writes new pages exactly
+again once there is slack. (c) Read: one kernel per precision pair de-quantizes in
+registers; the partial results of a sequence are merged exactly.}
 \label{fig:overview}
 \end{figure*}
 
