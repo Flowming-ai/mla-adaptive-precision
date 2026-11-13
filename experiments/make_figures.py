@@ -343,6 +343,98 @@ def fig_serving(model: str, trace: str) -> bool:
 
 
 # ----------------------------------------------------------------------
+# Figure: system overview (a drawing, no input data)
+# ----------------------------------------------------------------------
+BLUE_DARK = "#0b2f5c"
+
+
+def fig_overview() -> bool:
+    """Schematic of the three parts of the system: paged cache, control, read."""
+    from matplotlib.patches import FancyArrowPatch, Rectangle
+
+    fig, axes = plt.subplots(1, 3, figsize=(WIDE, 2.05), gridspec_kw={"wspace": 0.06, "width_ratios": [1.25, 1.0, 1.0]})
+    for ax in axes:
+        ax.set_xlim(0, 10)
+        ax.set_ylim(0, 6)
+        ax.axis("off")
+
+    def box(ax, x, y, w, h, face="white", edge=BLACK, text=None, size=6.0, colour=BLACK, **kw):
+        ax.add_patch(Rectangle((x, y), w, h, facecolor=face, edgecolor=edge, linewidth=0.6, **kw))
+        if text:
+            ax.text(x + w / 2, y + h / 2, text, ha="center", va="center", fontsize=size, color=colour)
+
+    def arrow(ax, a, b, colour=BLACK, style="-|>", width=0.7):
+        ax.add_patch(FancyArrowPatch(a, b, arrowstyle=style, mutation_scale=6, linewidth=width,
+                                     color=colour, shrinkA=0, shrinkB=0))
+
+    # (a) pages of one sequence; the height of a page is its size in memory
+    ax = axes[0]
+    ax.set_title("(a) Paged latent cache", loc="left")
+    ax.text(0.2, 5.7, "one sequence: pages of 64 tokens, height = bytes", fontsize=5.8, color=GREY, va="center")
+    base, w, gap = 3.0, 0.78, 0.09
+    pages = [("16", LIGHT)] + [("2", BLUE_DARK)] * 3 + [("4", BLUE)] * 2 + [("8", BLUE_LIGHT)] * 2 + [("16", LIGHT)] * 3
+    height = {"16": 1.9, "8": 0.95, "4": 0.48, "2": 0.24}
+    for i, (bits, face) in enumerate(pages):
+        x = 0.2 + i * (w + gap)
+        tail = i == len(pages) - 1
+        box(ax, x, base, w, height[bits], face="white" if tail else face, hatch="////" if tail else None,
+            edge=GREY if tail else BLACK)
+        ax.text(x + w / 2, base + height[bits] + 0.1, bits, ha="center", va="bottom", fontsize=5.6)
+
+    def under(i0, i1, text):
+        x0, x1 = 0.2 + i0 * (w + gap), 0.2 + i1 * (w + gap) + w
+        ax.plot([x0, x0, x1, x1], [base - 0.1, base - 0.22, base - 0.22, base - 0.1], color=GREY, linewidth=0.5)
+        ax.text((x0 + x1) / 2, base - 0.3, text, ha="center", va="top", fontsize=5.8)
+
+    under(0, 0, "sink")
+    under(1, 7, "aged pages (2, 4, 8 bit)")
+    under(8, 9, "recent")
+    under(10, 10, "tail")
+    # in-place demotion of one block
+    box(ax, 0.2, 0.75, 3.5, 0.85, face=LIGHT, text="bfloat16 page")
+    arrow(ax, (3.85, 1.17), (5.35, 1.17))
+    ax.text(4.6, 1.27, "demote", ha="center", va="bottom", fontsize=5.8)
+    box(ax, 5.5, 0.75, 1.75, 0.85, face=BLUE_LIGHT, text="8 bit")
+    box(ax, 7.25, 0.75, 1.75, 0.85, face="white", edge=GREY, linestyle=(0, (2, 1.5)), text="freed", colour=GREY)
+    ax.text(0.2, 0.5, "in place: same address, the tail of the block is freed", fontsize=5.8, color=GREY, va="top")
+
+    # (b) control: budget, usage, ladder
+    ax = axes[1]
+    ax.set_title("(b) Control", loc="left")
+    ax.plot([0.5, 3.4, 3.4, 6.6, 6.6, 9.6], [5.3, 5.3, 4.1, 4.1, 5.3, 5.3], color=BLACK, linewidth=0.8,
+            linestyle=(0, (3, 1.5)))
+    ax.plot([0.5, 2.2, 3.4, 3.45, 6.6, 8.2, 9.6], [4.3, 5.05, 5.15, 3.95, 4.0, 4.9, 5.12], color=BLUE, linewidth=1.0)
+    ax.text(9.6, 5.42, "budget $B(t)$", ha="right", va="bottom", fontsize=5.8)
+    ax.text(5.0, 3.82, "bytes in use", ha="center", va="top", fontsize=5.8, color=BLUE)
+    ax.text(0.5, 2.95, "demotion ladder: steps ordered by\nloss increase per byte saved", fontsize=5.8,
+            color=GREY, va="center")
+    rungs = ["L21 RoPE 16→8 bit", "L21 content 16→8 bit", "L4 content 16→8 bit", "L21 content 8→4 bit"]
+    for i, text in enumerate(rungs):
+        box(ax, 0.5, 1.95 - i * 0.5, 5.2, 0.44, face=BLUE_LIGHT if i < 2 else "white", text=text, size=5.6)
+    arrow(ax, (6.1, 2.35), (6.1, 1.5), colour=BLUE)
+    ax.text(6.4, 1.92, "over budget:\nnext rungs", fontsize=5.6, va="center", color=BLUE)
+    arrow(ax, (6.1, 0.45), (6.1, 1.25), colour=GREY)
+    ax.text(6.4, 0.85, "slack: new\npages exact", fontsize=5.6, va="center", color=GREY)
+
+    # (c) read: one kernel per precision pair, exact merge
+    ax = axes[2]
+    ax.set_title("(c) Read", loc="left")
+    box(ax, 0.0, 2.45, 2.0, 1.1, text="queries", size=5.8)
+    kernels = [("exact pages", LIGHT, BLACK), ("4-bit content\n8-bit RoPE", BLUE, "white"),
+               ("2-bit content\n4-bit RoPE", BLUE_DARK, "white")]
+    for i, (text, face, colour) in enumerate(kernels):
+        y = 4.15 - i * 1.7
+        box(ax, 2.9, y, 3.7, 1.1, face=face, text=text, colour=colour, size=5.8)
+        arrow(ax, (2.0, 3.0), (2.9, y + 0.55))
+        arrow(ax, (6.6, y + 0.55), (7.5, 3.0))
+    box(ax, 7.5, 2.45, 2.3, 1.1, text="exact\nmerge", size=5.8)
+    ax.text(4.75, 5.62, "one kernel per precision pair", ha="center", fontsize=5.8, color=GREY)
+    ax.text(4.75, 0.3, "codes de-quantized in registers", ha="center", fontsize=5.8, color=GREY)
+    save(fig, "overview")
+    return True
+
+
+# ----------------------------------------------------------------------
 # Registry: one entry per figure whose input files exist
 # ----------------------------------------------------------------------
 def _tags(pattern: str) -> list[tuple[str, ...]]:
@@ -357,7 +449,7 @@ def _tags(pattern: str) -> list[tuple[str, ...]]:
 
 
 def all_figures() -> dict:
-    figures = {}
+    figures = {"overview": fig_overview}
     for (gpu,) in _tags(r"kernel_latency_(.+)_g512\.csv"):
         figures[f"kernel_latency_{gpu}"] = lambda gpu=gpu: fig_kernel_latency(gpu)
     for (gpu,) in _tags(r"conversion_cost_(.+)\.csv"):
