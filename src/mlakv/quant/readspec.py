@@ -27,7 +27,16 @@ from dataclasses import dataclass
 import torch
 
 from mlakv.model.mla import VersionSelector
-from mlakv.quant.codecs import BF16, Codec
+from mlakv.quant.codecs import BF16, Codec, Exact
+
+#: Exact values behind the read path of a quantised cache: the query reads two
+#: versions of every token that hold the same numbers.  Nothing is quantised,
+#: but the sums of the attention are formed in another order, and in a
+#: bfloat16 model that alone changes the loss of individual tokens (rounding
+#: decisions flip and propagate).  A read with this "codec" is the *null read*
+#: against which the calibration measures: it carries the numerical noise of a
+#: quantised read without any of its error.
+SAME = Exact(name="same")
 
 
 @dataclass
@@ -96,6 +105,20 @@ class StaticReadSpec:
         opens_page = (q_pos % self.page_size == 0).unsqueeze(1)
         exact |= opens_page & (k_page == q_page - 1)
         return (~exact).long()
+
+
+def null_read_spec(
+    num_layers: int, layers: Sequence[int] | None = None, **protection
+) -> list[StaticReadSpec | None]:
+    """Per-layer specifications of a null read (see :data:`SAME`) of ``layers`` (default: all).
+
+    ``protection`` are the window arguments of :class:`StaticReadSpec`; they
+    must select the same protected region as the read the null read is
+    compared with, so that both evaluate the same sums in the same order.
+    """
+    chosen = set(range(num_layers) if layers is None else layers)
+    return [StaticReadSpec(content=SAME, rope=SAME, **protection) if i in chosen else None
+            for i in range(num_layers)]
 
 
 def uniform_spec(num_layers: int, **kwargs) -> list[StaticReadSpec]:

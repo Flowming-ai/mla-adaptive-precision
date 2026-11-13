@@ -2,7 +2,8 @@
 # Main pipeline on DeepSeek-V2-Lite, one GPU.  Order = importance: the tests
 # and the experiments behind the central claims come first, ablations and
 # extensions of the same experiments (more seeds, other budget levels) last.
-GENERATION=3  # latent basis for both paths (scripts/fit_basis.py); earlier generations: none, content only
+GENERATION=4  # calibration against null reads, with levels and pooled estimates; earlier generations:
+              # no basis, basis for the content path only, entry-by-entry sensitivity estimates
 source "$(dirname "$0")/common.sh"
 
 # The stages are inside a function because bash reads a script while it runs
@@ -24,14 +25,12 @@ pipeline() {
     SERVE="$PY experiments/serving.py --model $MODEL --content-group $G --sensitivity $SENS"
     CORE="bf16 static-C4R4 static-C2R4 static-opt@C4R4 adaptive@C4R4 adaptive@C2R4"
 
+    # Configurations of the ablation tables: the uniform plans, the reference
+    # rows and the layer-wise plans at three budgets.
+    FEW="bf16 null-read C8R16 C8R8 C4R8 C4R4 C2R8 C2R4 C2R2 opt@C4R4 ladder@C4R4 opt@C2R8 ladder@C2R8 flat-ladder@C2R8 ladder@C2R4"
+
     stage tests          $PY -m pytest tests -p no:cacheprovider
     stage tests_$OTHER   env MLAKV_CODES=$OTHER $PY -m pytest tests -p no:cacheprovider
-
-    # Design study of the storage format (simulation, in the reference basis): the
-    # measurements behind the choices above.
-    stage codec_study    $PY experiments/codec_study.py --model $MODEL
-    # ... and what the candidate formats do to the attention of each layer.
-    stage attention_shift $PY experiments/attention_shift.py --model $MODEL
 
     # The latent basis of the checkpoint.  Every stage below that is marked
     # `after basis` loads the model with it.
@@ -44,12 +43,20 @@ pipeline() {
     # Quality of fixed configurations in the main storage format.  In this
     # format most single demotions cost less than 0.001 nats, so the table that
     # orders them is measured on four times the text of the ablations below.
+    # The static stage evaluates every configuration of mlakv.eval.configs
+    # (about eighty, half a minute each).
     after basis && stage calib_g$N      $PY experiments/calibrate.py --model $MODEL --content-group $G --windows 64 --length 2048
     after calib_g$N && stage static_g$N $PY experiments/static_quality.py --model $MODEL --content-group $G --sensitivity $SENS --windows 48
 
     # Full decode step and the share spent reading the cache, with profiler traces.
     after basis && stage e2e_decode     $PY experiments/e2e_decode.py --model $MODEL --content-group $G \
         --contexts 1024 4096 8192 16384 32768 --batches 1 8 16 --trace-batch 8 --trace-context 8192
+
+    # Design study of the storage format (simulation, in the reference basis): the
+    # measurements behind the choices at the top of this file ...
+    stage codec_study    $PY experiments/codec_study.py --model $MODEL
+    # ... and what the candidate formats do to the attention of each layer.
+    stage attention_shift $PY experiments/attention_shift.py --model $MODEL
 
     # Serving under a budget with periodic dips: all policies and ablations.
     # 200 requests span about 30 service times, i.e. five dips per run.
@@ -70,13 +77,14 @@ pipeline() {
     # Ablation: the other scale granularity.
     after basis && stage calib_g$NA      $PY experiments/calibrate.py --model $MODEL --content-group $GA --windows 16 --length 2048
     after calib_g$NA && stage static_g$NA $PY experiments/static_quality.py --model $MODEL --content-group $GA \
-        --sensitivity results/sensitivity_${TAG}_g$NA.json --windows 48
+        --sensitivity results/sensitivity_${TAG}_g$NA.json --windows 48 --configs $FEW
 
     # Ablation: the other rounding rule, in the main basis and granularity.
     after basis && stage calib_$OTHER    env MLAKV_CODES=$OTHER $PY experiments/calibrate.py --model $MODEL --content-group $G \
         --windows 16 --length 2048 --tag _$OTHER
     after calib_$OTHER && stage static_$OTHER env MLAKV_CODES=$OTHER $PY experiments/static_quality.py --model $MODEL \
-        --content-group $G --sensitivity results/sensitivity_${TAG}_g${N}_$OTHER.json --windows 48 --tag _$OTHER
+        --content-group $G --sensitivity results/sensitivity_${TAG}_g${N}_$OTHER.json --windows 48 --tag _$OTHER \
+        --configs $FEW
 
     # Ablation: no latent basis (the cache entries of the reference model), both
     # granularities.  MLAKV_NO_BASIS makes the scripts ignore the basis file.
@@ -86,13 +94,9 @@ pipeline() {
         stage calib_ref_g$2  env MLAKV_NO_BASIS=1 $PY experiments/calibrate.py --model $MODEL --content-group $1 \
             --windows 16 --length 2048 --tag $REF
         after calib_ref_g$2 && stage static_ref_g$2 env MLAKV_NO_BASIS=1 $PY experiments/static_quality.py --model $MODEL \
-            --content-group $1 --sensitivity results/sensitivity_${TAG}_g$2$REF.json --windows 48 --tag $REF
+            --content-group $1 --sensitivity results/sensitivity_${TAG}_g$2$REF.json --windows 48 --tag $REF \
+            --configs $FEW
     done
-
-    # Ablation of the confidence bound: allocators that take the measured
-    # sensitivities at face value (z = 0) instead of the upper bound (z = 2).
-    after calib_g$N && stage static_z0     $PY experiments/static_quality.py --model $MODEL --content-group $G --sensitivity $SENS \
-        --windows 48 --z 0 --tag _z0 --configs bf16 opt@C8R8 ladder@C8R8 opt@C4R8 ladder@C4R8 opt@C4R4 ladder@C4R4 opt@C2R4 ladder@C2R4
 
     # Extensions.  More seeds for the dips experiment: the same command with a
     # longer seed list continues the stage above (same measured time scale).

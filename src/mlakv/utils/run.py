@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import os
 from collections.abc import Iterable
@@ -121,6 +122,11 @@ def geometry_of(config: MLAConfig, content_group: int = 64) -> CacheGeometry:
     d_c, d_r = config.kv_lora_rank, config.qk_rope_head_dim
     group = d_c if content_group in (0, None) or content_group > d_c else content_group
     return CacheGeometry(d_c, d_r, content_group=group, rope_group=min(64, d_r), tread=default_tread())
+
+
+def file_digest(path: str | Path) -> str:
+    """First 16 hex digits of the SHA-256 of a file: identifies its content in resume records."""
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
 
 
 def write_rows(path: str | Path, rows: Iterable[dict], meta: dict | None = None) -> Path:

@@ -11,10 +11,12 @@ from mlakv.policy.plan import (
     CacheGeometry,
     Plan,
     SensitivityTable,
+    allocation_table,
     demotion_ladder,
     ladder_profile,
     optimal_static_plan,
     plan_after,
+    random_effects,
     uniform_ladder,
 )
 
@@ -160,11 +162,11 @@ def test_conservative_table_charges_uncertainty():
     assert cons.meta["conservative_z"] == 2.0
     # With raw means the first steps look free, and the noisy items jump over the
     # 4-bit level straight to 2 bits (their noisy 2-bit estimate is not above the 4-bit one) ...
-    raw = demotion_ladder(t, GEO)
+    raw = demotion_ladder(t, GEO, estimator="raw")
     assert any(s.dloss == 0 for s in raw)
     assert any(s.from_bits == 8 and s.to_bits == 2 for s in raw)
     # ... with the conservative table every step costs something and no level is skipped.
-    safe = demotion_ladder(t, GEO, z=2.0)
+    safe = demotion_ladder(t, GEO, estimator="ucb")
     assert all(s.dloss > 0 for s in safe)
     assert all((s.from_bits, s.to_bits) in ((16, 8), (8, 4), (4, 2)) for s in safe)
     # the clearly harmful step comes last either way
@@ -173,4 +175,146 @@ def test_conservative_table_charges_uncertainty():
     first_c = next(i for i, s in enumerate(safe) if s.path == "c")
     first_r = next(i for i, s in enumerate(safe) if s.path == "r")
     assert first_c < first_r
-    assert optimal_static_plan(t, GEO, 1200, z=2.0).bytes_per_token(GEO) <= 1200
+    assert optimal_static_plan(t, GEO, 1200, estimator="ucb").bytes_per_token(GEO) <= 1200
+
+
+
+# ----------------------------------------------------------------------
+# Pooled estimates
+# ----------------------------------------------------------------------
+def _noisy_table(num_layers, truth, stderr, seed, spread=1.0):
+    """Entries ``truth(layer, path, bits) + N(0, (spread * stderr)^2)`` with ``stderr`` recorded."""
+    rng = random.Random(seed)
+    t = SensitivityTable(num_layers)
+    for layer in range(num_layers):
+        for path in ("c", "r"):
+            for bits in (8, 4, 2):
+                t.delta[(layer, path, bits)] = truth(layer, path, bits) + rng.gauss(0.0, spread * stderr)
+                t.stderr[(layer, path, bits)] = stderr
+    return t
+
+
+def test_random_effects_model():
+    # Equal errors: tau^2 is the sample variance minus the error variance.
+    x, var = [1.0, 2.0, 3.0, 4.0], [0.25] * 4
+    mu, tau2 = random_effects(x, var)
+    assert mu == pytest.approx(2.5) and tau2 == pytest.approx(5.0 / 3.0 - 0.25)
+    # Differences no larger than the errors explain: no between-item variance.
+    assert random_effects([1.0, 1.1, 0.9, 1.0], [1.0] * 4)[1] == 0.0
+    # Unequal errors: the precise item dominates the mean when the items agree.
+    mu, tau2 = random_effects([0.0, 1.0], [1e-6, 100.0])
+    assert tau2 == 0.0 and mu == pytest.approx(0.0, abs=1e-6)
+    # Without error information the plain moments are returned.
+    assert random_effects([1.0, 3.0], [0.0, 0.0]) == (2.0, 2.0)
+
+
+def test_pooling_removes_the_winners_curse():
+    """Layers that do not differ are not told apart, whatever the noise says."""
+    L, noise = 24, 1e-4
+    truth = lambda layer, path, bits: {8: 0.0, 4: 2e-5, 2: 3e-4}[bits] * (8.0 if path == "r" else 1.0)
+    t = _noisy_table(L, truth, noise, seed=3)
+    # Entry by entry the smallest 2-bit estimates of the content path are well below the truth ...
+    raw = sorted(t.delta[(layer, "c", 2)] for layer in range(L))
+    assert raw[0] < 3e-4 - noise
+    pooled = t.pooled()
+    values = [pooled.delta[(layer, "c", 2)] for layer in range(L)]
+    # ... the pooled estimates are close to the truth for every layer.
+    assert max(values) - min(values) < 0.5 * noise
+    assert sum(values) / L == pytest.approx(3e-4, abs=3 * noise / L**0.5)
+
+    # A ladder built entry by entry gives 2 bits first to the layers whose errors
+    # were negative: the entries it selects are below the truth on average.
+    def first_two_bit_layers(estimator, count=6):
+        steps = [s for s in demotion_ladder(t, GEO, estimator=estimator) if s.path == "c" and s.to_bits == 2]
+        return [s.layer for s in steps[:count]]
+
+    selected = first_two_bit_layers("ucb")
+    assert sum(t.delta[(layer, "c", 2)] for layer in selected) / len(selected) < 3e-4 - 0.5 * noise
+    # The pooled ladder selects on estimates that are right on average.
+    selected = first_two_bit_layers("pooled")
+    assert sum(pooled.delta[(layer, "c", 2)] for layer in selected) / len(selected) > 3e-4 - 0.5 * noise
+    assert pooled.meta["estimator"] == "pooled" and set(pooled.meta["groups"]) == {"c8", "c4", "c2", "r8", "r4", "r2"}
+
+
+def test_pooling_keeps_real_differences():
+    L, noise = 12, 1e-4
+    truth = lambda layer, path, bits: (0.0 if bits == 8 else 1e-4 if bits == 4 else 5e-3 * (1 + layer))
+    t = _noisy_table(L, truth, noise, seed=5)
+    pooled = t.pooled()
+    for layer in range(L):  # differences fifty times the noise survive almost unchanged
+        assert pooled.delta[(layer, "r", 2)] == pytest.approx(t.delta[(layer, "r", 2)], rel=0.02)
+    order = [s.layer for s in demotion_ladder(t, GEO) if s.path == "r" and s.to_bits == 2]
+    assert order == list(range(L))  # least sensitive layer first
+
+
+def test_pooling_does_not_pull_in_a_clear_outlier():
+    """One layer far from all others, measured with a large error of its own, stays apart.
+
+    This is the 2-bit content path of the small model.  The between-layer
+    variance of the random-effects model is set by the eleven precise entries,
+    so the model alone would shrink the twelfth almost completely.
+    """
+    L = 12
+    t = _noisy_table(L, lambda layer, path, bits: 2e-4, 2e-4, seed=11)
+    t.delta[(9, "c", 2)], t.stderr[(9, "c", 2)] = 1.8e-2, 2e-3
+    pooled = t.pooled()
+    assert pooled.delta[(9, "c", 2)] == 1.8e-2  # as measured
+    assert pooled.meta["groups"]["c2"]["apart"] == [9]
+    # ... and the others are pooled as if it were not there: closer together than measured.
+    others = [pooled.delta[(layer, "c", 2)] for layer in range(L) if layer != 9]
+    raw = [t.delta[(layer, "c", 2)] for layer in range(L) if layer != 9]
+    assert max(others) - min(others) < 0.75 * (max(raw) - min(raw))
+    assert max(others) < 1e-3
+    last = [s for s in demotion_ladder(t, GEO) if s.path == "c" and s.to_bits == 2][-1]
+    assert last.layer == 9
+
+
+def test_levels_fix_the_mean_of_a_group():
+    L, noise = 16, 1e-4
+    t = _noisy_table(L, lambda layer, path, bits: 2e-4, noise, seed=7)  # entries biased upwards by 2e-4
+    t.level = {("c", 8): -1e-4, ("c", 4): 3.2e-4, ("c", 2): 1.6e-2,
+               ("r", 8): 0.0, ("r", 4): 8e-4, ("r", 2): 0.4}
+    pooled = t.pooled()
+    mean = lambda path, bits: sum(pooled.delta[(layer, path, bits)] for layer in range(L)) / L
+    # The mean of a group is its level divided by L, not the mean of its entries (2e-4 here).
+    # (Up to what clipping at zero and the order of the widths add: a layer whose
+    # shrunk deviation would make it negative is set to zero.)
+    slack = 0.1 * noise
+    assert 0.0 <= mean("c", 8) < slack  # a negative level means "free"
+    assert mean("c", 4) == pytest.approx(3.2e-4 / L, abs=slack)
+    assert mean("c", 2) == pytest.approx(1.6e-2 / L, abs=slack)
+    assert mean("r", 2) == pytest.approx(0.4 / L, abs=slack)
+    assert pooled.meta["groups"]["c4"]["level"] == 3.2e-4
+    # When the entries of every group scatter less than their errors allow, no
+    # difference between layers is detected (tau = 0) and all layers get the
+    # same estimate.  The calibrated ladder is then the ladder that ignores
+    # sensitivities, up to the order of the groups: within a group the layers
+    # go down in their natural order.
+    quiet = _noisy_table(L, lambda layer, path, bits: 2e-4, noise, seed=8, spread=0.3)
+    quiet.level = dict(t.level)
+    flat = quiet.pooled()
+    assert all(g["tau"] == 0.0 for g in flat.meta["groups"].values())
+    assert len({flat.delta[(layer, "c", 2)] for layer in range(L)}) == 1
+    steps = demotion_ladder(quiet, GEO)
+    for path in ("c", "r"):
+        for to_bits in (8, 4, 2):
+            layers = [s.layer for s in steps if s.path == path and s.to_bits == to_bits]
+            assert layers in ([], list(range(L)))
+    assert [s.layer for s in steps if s.path == "r" and s.to_bits == 2] == list(range(L))
+    # ... and the estimator can be switched off.
+    assert allocation_table(t, "raw").delta[(0, "c", 4)] == max(t.delta[(0, "c", 8)], t.delta[(0, "c", 4)], 0.0)
+    with pytest.raises(ValueError):
+        allocation_table(t, "something")
+
+
+def test_table_without_errors_is_used_as_measured():
+    t = _table(num_layers=3, seed=2)
+    assert t.pooled().delta == t.monotone().delta
+
+
+def test_levels_round_trip(tmp_path):
+    t = _table(num_layers=2, seed=6)
+    t.level[("c", 4)], t.level_stderr[("c", 4)] = 1.5e-3, 2e-4
+    t.save(tmp_path / "t.json")
+    again = SensitivityTable.load(tmp_path / "t.json")
+    assert again.level == t.level and again.level_stderr == t.level_stderr
