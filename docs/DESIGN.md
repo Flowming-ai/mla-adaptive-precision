@@ -58,24 +58,30 @@ and the output projection. Everything downstream depends only on this
 interface. Equivalence with the reference is tested
 (`tests/test_model_equivalence.py`, details in `docs/THIRD_PARTY.md`).
 
-## 3. Storage formats (`mlakv/quant/codecs.py`)
+## 3. Storage formats (`mlakv/quant/codecs.py`, `mlakv/model/basis.py`)
 
-### 3.1 Nested mid-rise codes
+### 3.1 Nested codes
 
 A page is stored either exactly (bfloat16) or as integer codes of 8, 4 or 2
-bits with one float16 scale `s` per token and group of coordinates:
+bits with one float16 scale `s = max |x|` per token and group of coordinates.
+Two rounding rules are implemented:
 
 ```
-u  = clamp(floor((x / s + 1) * 2^(b-1)), 0, 2^b - 1)        s = max |x| over the group
-x^ = (2u + 1 - 2^b) * s / 2^b
+mid-rise    u  = clamp(floor((x / s + 1) * 2^(b-1)), 0, 2^b - 1)        256 / 16 / 4 levels, none at zero
+            x^ = (2u + 1 - 2^b) * s / 2^b
+mid-tread   u8 = clamp(round(127 x / s), -127, 127) + 127                255 / 15 / 3 levels around zero
+            u4 = u8 // 17,   u2 = u4 // 5
+            x^ = (u_b - M_b) * w_b * s / 127       M = 127, 7, 1    w = 1, 17, 85
 ```
 
-This is a uniform *mid-rise* quantiser (reconstruction at bin centres, no zero
-level). We chose it for one property: **the codes are nested**,
-`u_(b-k) = u_b >> k`. Consequences:
+Both have the property the system is built on: **the codes are nested**. A
+coarser code is a function of the finer one - a bit shift for mid-rise, an
+integer division for mid-tread (255 = 17 * 15 and 15 = 5 * 3, so every cell of
+the coarser quantiser is the union of an odd number of finer cells around the
+same level). Consequences:
 
-1. Lowering the precision of a stored page is a bit shift. It needs neither the
-   original values nor a new scale.
+1. Lowering the precision of a stored page needs neither the original values
+   nor a new scale.
 2. The result is *bit-identical* to quantising the original values directly at
    the lower precision. A token's stored value therefore depends only on its
    current bit width, never on the sequence of budget changes it went through
@@ -84,21 +90,88 @@ level). We chose it for one property: **the codes are nested**,
 3. Simulation is exact: "exact value + current bit width" fully describes the
    cache, which is what makes the fast evaluation path of Section 7 valid.
 
-The price is that all bit widths share the range `s`. For a 2-bit code a
-tighter range would have a lower error; with groups of 64 coordinates the
-group maximum of roughly Gaussian data is about 2.4 standard deviations and the
-loss against the optimal 2-bit uniform quantiser is small, with one scale per
-512 coordinates it is larger. The experiments report both granularities.
+The price is that all bit widths share the range `s`.
 
-### 3.2 Scale granularity: accuracy versus read speed
+### 3.2 The basis in which the latent is quantised
+
+The first measurements on DeepSeek-V2-Lite showed that the format matters more
+than anything else in the system (`experiments/codec_study.py`,
+`results/codec_study_deepseek-v2-lite.csv`; loss increase in nats over the
+exact cache when every layer stores its content latent in the given format,
+RoPE key at 8 bits, WikiText-103 test):
+
+| content latent stored as | 4 bits | 2 bits |
+|---|---|---|
+| mid-rise, one scale per token | +0.340 | +8.34 |
+| mid-rise, one scale per 64 coordinates | +0.0056 | +0.513 |
+| mid-tread, one scale per token | +0.0023 | +0.171 |
+| mid-tread, one scale per 64 coordinates | +0.0009 | +0.057 |
+| affine round-to-nearest, 64 coordinates (QuantMLA's quantiser) | +0.0006 | +0.0148 |
+| channels equalised, then mid-rise, one scale per token | +0.117 | +0.962 |
+| **Hadamard rotation, then mid-rise, one scale per token** | **+0.0007** | **+0.0102** |
+| Hadamard rotation, then mid-rise, one scale per 64 coordinates | +0.0000 | +0.0057 |
+| Hadamard rotation, then mid-tread, one scale per token | +0.0003 | +0.0159 |
+
+What the latents look like explains the first row: a few channels are
+consistently much larger than the rest (the largest coordinate of a token is 5
+to 13 times its root-mean-square value, against 3.2 for a Gaussian vector of
+this width; eight of the 512 channels hold 20-60% of the energy). The range
+follows the largest coordinate, the other coordinates fall into the two
+innermost cells of a mid-rise code and are read back as plus or minus half a
+step.
+
+The sixth row shows that the size of the error is not what is wrong with
+that. Dividing every channel by its root-mean-square value makes the
+coordinates of a token alike and lowers the mean squared error fivefold - as
+much as the rotation does - but the loss stays at 0.12, while the mid-tread
+code of the third row has the mean squared error of the first row and loses
+0.002. Our reading: a mid-rise code turns a coordinate that is small against
+the range into plus or minus half a step, and a coordinate that has the same
+sign in most tokens then gets an error of the same sign in most tokens. An
+attention output is a weighted *mean* over tokens, so errors with zero mean
+average out and a common bias passes through to the residual stream
+unchanged. A zero level removes such a bias; so does mixing the coordinates.
+The study reports the bias of every candidate's error next to its size
+(`mean_relative_bias`) to test this reading.
+
+**The latent basis.** MLA touches a cached content latent only through two
+matrices: scores use `W_UK c`, the output is `W_UV sum_j a_j c_j`. For any
+invertible `T` the cache can hold `T c` if both matrices are multiplied by
+`T^-1` once; scores and outputs are unchanged and a read costs exactly what
+it cost before. The only new work is `T c` for a token that enters the cache,
+one 512 x 512 product per layer. We use a randomised Hadamard rotation
+(`H diag(+-1) / sqrt(d_c)`, no data needed): every new coordinate is a signed
+mean of all old ones, so the coordinates become Gaussian-like with zero-mean
+errors, and the mid-rise code - one more level than mid-tread, nested by
+shifts - is the better of the two rules (last rows). Equalising before
+rotating is worse than rotating alone (+0.0014 / +0.033): the rotation alone
+spreads the error evenly in absolute terms, equalisation makes it proportional
+to the size of a channel.
+
+The RoPE key has less freedom: the stored key must remain a key that the
+position encoding has rotated plane by plane, and only a scaling of whole
+planes commutes with that. Scaling the planes to equal size does not help
+(4 bits: +0.046 against +0.019 without). The RoPE key therefore stays in the
+reference basis; its 4-bit code costs +0.019 when used in every layer, which
+the layer-wise allocation of Section 6 avoids where it is expensive.
+
+The basis is stored with the checkpoint (`latent_basis.pt`, written by
+`scripts/fit_basis.py`) and applied by `load_model`; the folded matrices are
+kept in float32 because `W T^-1` is not representable in bfloat16. The model
+is the same function in any basis (`tests/test_basis.py`, float64). Baseline
+codecs are defined on the latents of the reference model and are applied
+there (`InBasis`), so a baseline row means the same with and without a basis.
+
+### 3.3 Scale granularity: accuracy versus read speed
 
 `content_group = 64` stores eight scales per token for the content latent,
-`content_group = d_c` one. One scale per token is coarser but allows *scale
-folding* in the read kernel (Section 5.2), which is what makes low-precision
-reads faster than exact reads. The RoPE key is 64 wide and always has one
-scale. Both settings are implemented and compared.
+`content_group = d_c` one. One scale per token allows *scale folding* in the
+read kernel (Section 5.2) and costs 14 bytes less per token and layer. In the
+rotated basis the finer scales buy little (table above), so one scale per
+token is the main configuration and eight scales the ablation. The RoPE key
+is 64 wide and always has one scale.
 
-### 3.3 Baseline formats
+### 3.4 Baseline formats
 
 `FP8E4M3` (per-token scaled 8-bit float; the cache format of SnapMLA) and
 `AffineInt` (per-token asymmetric affine round-to-nearest with groups of 64;
