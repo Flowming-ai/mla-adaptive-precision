@@ -179,6 +179,89 @@ def fig_conversion_cost(gpu: str = "rtx5060ti") -> bool:
 
 
 # ----------------------------------------------------------------------
+# Figure: the storage format (design study and its mechanism)
+# ----------------------------------------------------------------------
+FORMAT_ROWS = [  # (candidate without the bit width, label)
+    ("rise{b}.g512", "mid-rise"),
+    ("tread{b}.g512", "mid-tread"),
+    ("rise{b}.g512.eq", "equalised + mid-rise"),
+    ("affine{b}.g64", "affine, 8 scales [QuantMLA]"),
+    ("affine{b}.g64.nhad", "rotated + affine [QuaRot]"),
+    ("rise{b}.g512.had", "rotated + mid-rise (ours)"),
+]
+
+
+def fig_codec_study(model: str) -> bool:
+    """(a) loss of each storage format of the content latent; (b) what three of them do to a layer."""
+    f = RESULTS / f"codec_study_{model}.csv"
+    if not f.exists():
+        return False
+    d = pd.read_csv(f).set_index("candidate")
+    # "g512" in FORMAT_ROWS stands for one scale per token; the files name the width of the model.
+    widths = [int(m.group(1)) for c in d.index if (m := re.fullmatch(r"rise4\.g(\d+)", c))]
+    if not widths:
+        return False
+    token = f".g{max(widths)}"
+    names = lambda cand, bits: cand.format(b=bits).replace(".g512", token)  # noqa: E731
+    shift_file = RESULTS / f"attention_shift_{model}.csv"
+    panels = 2 if shift_file.exists() else 1
+    fig, axes = plt.subplots(1, panels, figsize=(WIDE if panels == 2 else COL, 1.9),
+                             gridspec_kw={"width_ratios": [1.5, 1.0][:panels], "wspace": 0.55})
+    axes = [axes] if panels == 1 else list(axes)
+
+    # (a) one row per format, one marker per bit width, logarithmic loss axis
+    ax = axes[0]
+    rows = [(c, label) for c, label in FORMAT_ROWS if names(c, 4) in d.index and names(c, 2) in d.index]
+    floor = 2e-4  # losses below the resolution of the measurement are drawn at this value
+    for y, (cand, _) in enumerate(rows):
+        for bits, colour, filled in ((4, BLUE, True), (2, ORANGE, True)):
+            r = d.loc[names(cand, bits)]
+            x = max(float(r.dnll), floor)
+            ax.plot([x], [y], marker="o", markersize=4.2, color=colour,
+                    markerfacecolor=colour if filled else "white", linestyle="none",
+                    label=f"{bits} bits" if y == 0 else None)
+            ax.text(x * 1.35, y, f"{float(r.dnll):+.4f}" if abs(r.dnll) < 0.1 else f"{float(r.dnll):+.2f}",
+                    va="center", ha="left", fontsize=5.5, color=colour)
+    ax.set_yticks(range(len(rows)))
+    ax.set_yticklabels([label for _, label in rows])
+    ax.invert_yaxis()
+    ax.set_xscale("log")
+    ax.set_xlim(floor * 0.7, 60)
+    ax.set_xlabel("loss increase over the exact cache (nats)")
+    ax.grid(axis="x")
+    ax.legend(loc="lower right", handletextpad=0.2, borderaxespad=0.1)
+    panel(ax, "a", "Content latent, one format in all layers")
+
+    # (b) the most affected layer at 2 bits: change of the layer output and of the attention mass
+    if panels == 2:
+        ax = axes[1]
+        s = pd.read_csv(shift_file)
+        picks = [(names(c, 2), label) for c, label in FORMAT_ROWS
+                 if c in ("rise{b}.g512", "tread{b}.g512", "rise{b}.g512.had")]
+        picks = [(c, label) for c, label in picks if (s.candidate == c).any()]
+        if not picks:
+            return False
+        worst = s[s.candidate == picks[0][0]].sort_values("output_error").iloc[-1].layer
+        sel = s[s.layer == worst].set_index("candidate")
+        y = range(len(picks))
+        ax.barh(list(y), [sel.loc[c].output_error for c, _ in picks], height=0.55, color=BLUE)
+        for i, (c, _) in enumerate(picks):
+            r = sel.loc[c]
+            ax.text(r.output_error * 1.15, i, f"KL {r.kl:.2f}, mass {r.mass_change:+.2f}",
+                    va="center", ha="left", fontsize=5.5, color=BLACK)
+        ax.set_yticks(list(y))
+        ax.set_yticklabels([label.replace(" (ours)", "") for _, label in picks])
+        ax.invert_yaxis()
+        ax.set_xscale("log")
+        shown = [sel.loc[c].output_error for c, _ in picks]
+        ax.set_xlim(min(shown) / 10, max(shown) * 60)
+        ax.set_xlabel("change of the layer output (relative, squared)")
+        panel(ax, "b", f"Layer {int(worst)} at 2 bits")
+    save(fig, f"codec_study_{model}")
+    return True
+
+
+# ----------------------------------------------------------------------
 # Figure: quality of fixed configurations and per-layer sensitivities
 # ----------------------------------------------------------------------
 def _valid(d: pd.DataFrame) -> pd.DataFrame:
@@ -454,6 +537,8 @@ def all_figures() -> dict:
         figures[f"kernel_latency_{gpu}"] = lambda gpu=gpu: fig_kernel_latency(gpu)
     for (gpu,) in _tags(r"conversion_cost_(.+)\.csv"):
         figures[f"conversion_cost_{gpu}"] = lambda gpu=gpu: fig_conversion_cost(gpu)
+    for (model,) in _tags(r"codec_study_((?:(?!_latents).)+)\.csv"):
+        figures[f"codec_study_{model}"] = lambda m=model: fig_codec_study(m)
     for model, group in _tags(r"static_quality_(.+)_g(\d+)\.csv"):
         figures[f"static_quality_{model}_g{group}"] = lambda m=model, g=int(group): fig_static_quality(m, g)
     for model, trace in _tags(r"serving_(.+)_(dips|walk|tight|constant)\.csv"):
