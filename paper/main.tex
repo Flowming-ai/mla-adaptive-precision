@@ -136,10 +136,8 @@ o_{t,i}&=W^{UV}_i\textstyle\sum_{j\le t}a_i(t,j)\,c_j ,
 \end{equation}
 with $a_i=\mathrm{softmax}_j\,s_i$ and temperature $\tau$. The public reference
 implementation instead caches decompressed per-head keys and values (5{,}120
-numbers per token and layer for DeepSeek-V2-Lite). We re-implemented the model so
-that attention reads only $(c,k^R)$; its logits are bit-identical to the reference
-once the reference's float32 intermediate steps are repeated, and the absorbed
-and decompressed forms agree to $10^{-13}$ in float64.
+numbers per token and layer for DeepSeek-V2-Lite); we re-implemented the model so
+that attention reads only $(c,k^R)$.
 
 \subsection{Nested codes in a rotated basis}
 A page is stored exactly or as $b$-bit codes, $b\in\{8,4,2\}$, with one float16
@@ -194,17 +192,15 @@ remains. The page that receives new tokens is always exact.
 
 \subsection{Read kernels}
 A decode step evaluates \eqref{eq:absorbed} for one query per head against all
-cached tokens. We wrote the kernels in Triton \cite{triton}, one specialized
-variant per precision pair (content bits, RoPE bits). Each sequence is cut into
-runs of equal precision and splits of a few pages; a split is processed by one
-GPU program with an online softmax \cite{onlinesoftmax}, and the partial results
-of a sequence are merged exactly, as in split-KV decoding
-\cite{flashattention,flashmla}. Codes are de-quantized in registers. A byte holds
-$8/b$ neighbouring codes; rather than re-ordering them, the kernel treats each bit
-field as a \emph{stream} over a strided subset of coordinates and takes the dot
-products stream by stream. With one scale per token the multiplication by the
-scale is \emph{folded} from the token tile onto the score tile, which removes one
-multiply per cached number.
+cached tokens. The kernels are written in Triton \cite{triton}, one specialized
+variant per precision pair (content bits, RoPE bits). A sequence is cut into
+runs of equal precision and splits of a few pages; each split is one GPU program
+with an online softmax \cite{onlinesoftmax}, and the partial results are merged
+exactly, as in split-KV decoding \cite{flashattention,flashmla}. Codes are
+de-quantized in registers: a byte holds $8/b$ neighbouring codes, each bit field
+is treated as a \emph{stream} over a strided subset of coordinates, and with one
+scale per token the multiplication by the scale is \emph{folded} from the token
+tile onto the score tile, which removes one multiply per cached number.
 
 \subsection{Calibration, static optimum and demotion ladder}
 For every item $(\ell,p)$, layer $\ell$ and path $p\in\{\text{content, RoPE}\}$,
@@ -226,13 +222,12 @@ with the static optima.
 \subsection{Online controller}
 The controller keeps one integer, the number of ladder rungs in force. The page
 being written, the two pages before it and the first page of a sequence
-\cite{streamingllm} are never touched. Before a token is written, pages that
-left this window are stored with the current plan. If an allocation would exceed
-97\% of $B(t)$, further rungs are applied, each lowering one item for all
-eligible pages of all sequences, until usage is below 90\% or a configured floor
-is reached; only then does the engine fall back to queueing and pre-emption.
+\cite{streamingllm} are never touched; pages that leave this window are stored
+with the current plan. If an allocation would exceed 97\% of $B(t)$, further
+rungs are applied to all eligible pages until usage is below 90\% or a
+configured floor is reached; only then does the engine queue and pre-empt.
 Stored pages cannot regain bits, but once usage has stayed below 75\% of the
-budget for 64 steps, new pages are written exactly again (hysteresis).
+budget for 64 steps, new pages are written exactly again.
 
 \subsection{Experimental setup}
 \label{sec:setup}
