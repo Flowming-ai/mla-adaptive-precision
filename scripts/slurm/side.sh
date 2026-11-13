@@ -15,7 +15,7 @@ stage conversion     $PY experiments/conversion_cost.py --contexts 4096 16384 65
 
 # Full decode step of DeepSeek-V2-Lite and the share spent reading the cache.
 need $LITE/REVISION && stage e2e_decode $PY experiments/e2e_decode.py --model $LITE \
-    --contexts 1024 4096 8192 16384 32768 --batches 1 8 16
+    --contexts 1024 4096 8192 16384 32768 --batches 1 8 16 --trace-batch 8 --trace-context 8192
 
 # LongBench-E with the chat model; its own sensitivity table for the layer-wise plans.
 CS=results/sensitivity_deepseek-v2-lite-chat_g512.json
@@ -36,5 +36,5 @@ need $SS && stage small_static  $PY experiments/static_quality.py --model $SMALL
 need $SS && stage small_serving $PY experiments/serving.py --model $SMALL --sensitivity $SS --trace dips \
     --prompt-lengths 1024 2048 3072 --output-length 128
 need $SMALL/config.json && stage small_e2e $PY experiments/e2e_decode.py --model $SMALL \
-    --contexts 1024 4096 8192 16384 --batches 1 8 16
+    --contexts 1024 4096 8192 16384 --batches 1 8 16 --trace-batch 8 --trace-context 4096
 finish
