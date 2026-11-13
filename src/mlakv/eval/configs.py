@@ -30,6 +30,14 @@ Families
     recent tokens exact).  QuantMLA's *learned transformations* are not
     included (its code is unreleased); the paper's own "RTN" rows are the
     corresponding numbers.
+
+The baselines are defined on the latents of the reference model.  When the
+model caches its latents in another basis (:mod:`mlakv.model.basis`) their
+codecs are applied in the reference basis all the same
+(:class:`~mlakv.quant.codecs.InBasis`), so a baseline row means the same thing
+with and without a basis.  ``quantmla-rtn-*-ourbasis`` are additional rows in
+which QuantMLA's quantiser is applied to the transformed latents: its codec
+with our preprocessing.
 """
 
 from __future__ import annotations
@@ -51,7 +59,7 @@ from mlakv.policy.plan import (
     plan_after,
     uniform_ladder,
 )
-from mlakv.quant.codecs import BF16, FP8, AffineInt
+from mlakv.quant.codecs import BF16, FP8, AffineInt, Codec, InBasis
 from mlakv.quant.readspec import StaticReadSpec
 
 UNIFORM = [(8, 16), (8, 8), (4, 8), (4, 4), (2, 4), (2, 2)]
@@ -82,15 +90,30 @@ def _plan_config(
     )
 
 
+def _in_reference_basis(content: Codec, rope: Codec, bases: Sequence | None, num_layers: int):
+    """Per-layer codecs that apply ``content``/``rope`` to the latents of the reference model."""
+    contents, ropes = [content] * num_layers, [rope] * num_layers
+    for i, basis in enumerate(bases or ()):
+        if basis.content is not None:
+            contents[i] = InBasis.undoing(content, basis.content, basis.content_inv)
+        if basis.rope_scale is not None:
+            scale = basis.rope_scale
+            ropes[i] = InBasis.undoing(rope, torch.diag(1.0 / scale), torch.diag(scale))
+    return contents, ropes
+
+
 def _token_config(
-    name: str, num_layers: int, content, rope, window: int, sink: int, d_c: int, d_r: int
+    name: str, num_layers: int, content, rope, window: int, sink: int, d_c: int, d_r: int,
+    bases: Sequence | None = None,
 ) -> CacheConfig:
-    spec = [StaticReadSpec(content=content, rope=rope, window=window, sink=sink) for _ in range(num_layers)]
+    contents, ropes = _in_reference_basis(content, rope, bases, num_layers)
+    spec = [StaticReadSpec(content=contents[i], rope=ropes[i], window=window, sink=sink)
+            for i in range(num_layers)]
     return CacheConfig(
         name=name, family="baseline",
         bytes_per_token=num_layers * (content.bytes_per_token(d_c) + rope.bytes_per_token(d_r)),
         read_spec=spec,
-        make_rule=lambda cache: TokenWindowRule(content, rope, window=window, sink=sink),
+        make_rule=lambda cache: TokenWindowRule(contents, ropes, window=window, sink=sink),
     )
 
 
@@ -112,8 +135,13 @@ def build_configs(
     page_size: int = 64,
     names: Sequence[str] | None = None,
     z: float = 2.0,
+    bases: Sequence | None = None,
 ) -> dict[str, CacheConfig]:
     """All configurations (or those listed in ``names``), keyed by name.
+
+    ``bases`` is the latent basis of the model the configurations are for
+    (``model.latent_basis``); it only matters for the baselines, see the module
+    docstring.
 
     ``recent_pages`` / ``sink_pages`` define the protected window of our cache
     (default: the page being written, the two pages before it and the first
@@ -138,12 +166,14 @@ def build_configs(
         add(_plan_config(f"C{c}R{r}-nosink", "ablation", plan, **dict(kw, sink_pages=0)))
 
     # ---- baselines with their own codecs and token-granular protection ----
-    add(_token_config("snapmla", num_layers, FP8, BF16, window=1, sink=0, d_c=d_c, d_r=d_r))
+    add(_token_config("snapmla", num_layers, FP8, BF16, window=1, sink=0, d_c=d_c, d_r=d_r, bases=bases))
     for c, r in ((4, 4), (2, 4)):
         content = AffineInt(f"a{c}", c)
         rope = AffineInt(f"a{r}", r, scale_storage=torch.float32)
-        add(_token_config(f"quantmla-rtn-C{c}R{r}", num_layers, content, rope, 128, 4, d_c, d_r))
-        add(_token_config(f"quantmla-rtn-C{c}R{r}-noprotect", num_layers, content, rope, 1, 0, d_c, d_r))
+        add(_token_config(f"quantmla-rtn-C{c}R{r}", num_layers, content, rope, 128, 4, d_c, d_r, bases))
+        add(_token_config(f"quantmla-rtn-C{c}R{r}-noprotect", num_layers, content, rope, 1, 0, d_c, d_r, bases))
+        if bases is not None:
+            add(_token_config(f"quantmla-rtn-C{c}R{r}-ourbasis", num_layers, content, rope, 128, 4, d_c, d_r))
 
     # ---- layer-wise plans at the byte budgets of the uniform configurations ----
     if table is not None:

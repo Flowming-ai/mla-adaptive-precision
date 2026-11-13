@@ -120,6 +120,37 @@ def test_three_routes_agree(model, c_bits, r_bits):
             assert arena.page_bits(0, layer, path).tolist() == [bits] * 5 + [16, 16]
 
 
+def test_routes_agree_in_a_rotated_latent_basis(model):
+    """With the cache entries kept in a rotated basis the model still computes the same
+    logits in bfloat16 (up to rounding), and the three routes still agree on a demoted cache."""
+    from mlakv.model.basis import make_basis
+
+    cfg = model.config
+    g = torch.Generator().manual_seed(7)
+    ids = torch.randint(0, cfg.vocab_size, (1, 100), generator=g).cuda()
+    plain = model(ids, attn="latent").float()
+    reference_path = model(ids, attn="reference").float()
+    scale = plain.abs().max().item()
+    rounding = (plain - reference_path).abs().median().item() / scale  # route-to-route noise in bfloat16
+    model.set_latent_basis(*make_basis(model, content="hadamard", seed=3))
+    try:
+        rotated = model(ids, attn="latent").float()
+        # Same function: the rotated model is as close to the oracle path as the plain one.
+        assert (rotated - reference_path).abs().median().item() / scale < 3 * rounding + 1e-3
+        arena = ArenaCache(cfg, 1 << 24, max_slots=2, max_tokens=512, page_size=PAGE,
+                           split_pages=2, unit_bytes=32)
+        via_arena = _run(model, arena, ids, 4, 8, 1, _demote_arena)
+        reference = ReferenceCache(cfg, page_size=PAGE, device="cuda", dtype=torch.bfloat16)
+        via_reference = _run(model, reference, ids, 4, 8, 1, _demote_reference)
+        spec = uniform_spec(cfg.num_hidden_layers, content=I4, rope=I8, recent_pages=1, page_size=PAGE)
+        simulated = model(ids, attn="latent", read_spec=spec).float()
+        assert (via_reference - simulated).abs().median().item() / scale < 0.01
+        assert (via_arena - via_reference).abs().median().item() / scale < 0.02
+        assert arena.bytes_used() == reference.bytes_used()
+    finally:
+        model.set_latent_basis(None)
+
+
 def test_serving_engine_on_the_arena_cache(model):
     """The engine runs on the GPU cache with real timing and agrees with the reference run.
 

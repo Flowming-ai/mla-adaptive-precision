@@ -78,10 +78,14 @@ class TokenWindowRule:
     every token right after the step that wrote it, which is how a cache that
     quantises on insertion (SnapMLA) behaves for all later readers; a window of
     0 is treated as 1 here because a token cannot be re-read before it exists.
+
+    ``content`` and ``rope`` are one codec for all layers or a sequence with a
+    codec per layer (needed when the model caches its latents in a per-layer
+    basis and the codec has to be applied in the reference basis).
     """
 
-    content: Codec
-    rope: Codec
+    content: Codec | Sequence[Codec]
+    rope: Codec | Sequence[Codec]
     window: int = 0
     sink: int = 0
     _done: dict[int, int] = field(default_factory=dict)  # seq -> tokens already quantised
@@ -92,8 +96,10 @@ class TokenWindowRule:
         hi = n - max(self.window, 1) + 1
         if hi > lo:
             for layer in range(cache.config.num_hidden_layers):
-                cache.set_range_codec(seq_id, layer, "c", lo, hi, self.content)
-                cache.set_range_codec(seq_id, layer, "r", lo, hi, self.rope)
+                content = self.content if isinstance(self.content, Codec) else self.content[layer]
+                rope = self.rope if isinstance(self.rope, Codec) else self.rope[layer]
+                cache.set_range_codec(seq_id, layer, "c", lo, hi, content)
+                cache.set_range_codec(seq_id, layer, "r", lo, hi, rope)
             self._done[seq_id] = hi
 
     def forget(self, seq_id: int) -> None:

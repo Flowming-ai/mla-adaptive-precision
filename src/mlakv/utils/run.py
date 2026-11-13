@@ -12,6 +12,7 @@ import torch
 
 from mlakv.config import MLAConfig
 from mlakv.data.text import TextTokenizer
+from mlakv.model.basis import load_basis
 from mlakv.model.loader import load_checkpoint
 from mlakv.model.transformer import MLATransformer
 from mlakv.policy.plan import CacheGeometry
@@ -25,6 +26,10 @@ RESULTS = Path(os.environ.get("MLAKV_RESULTS") or REPO / "results")
 
 
 TINY_RANDOM = "tiny-random"
+
+# Facts about the loaded model that every result file of the process records
+# (filled by load_model, written by write_rows).
+_RUN_CONTEXT: dict = {}
 
 
 def tiny_random_model(device: str = "cuda", seed: int = 0) -> MLATransformer:
@@ -49,15 +54,28 @@ def tiny_random_model(device: str = "cuda", seed: int = 0) -> MLATransformer:
     return model.requires_grad_(False)
 
 
-def load_model(model_dir: str | Path, device: str = "cuda") -> tuple[MLATransformer, TextTokenizer | None]:
+def load_model(model_dir: str | Path, device: str = "cuda",
+               basis: bool = True) -> tuple[MLATransformer, TextTokenizer | None]:
     """Load a checkpoint in bfloat16 together with its tokenizer.
+
+    If the checkpoint directory holds a latent basis (``latent_basis.pt``,
+    written by ``scripts/fit_basis.py``) the model caches its latents in that
+    basis; ``basis=False``, or the environment variable ``MLAKV_NO_BASIS=1``,
+    ignores the file.  Which of the two happened is recorded in the metadata
+    of every result file.
 
     The special name ``tiny-random`` returns :func:`tiny_random_model` and no
     tokenizer; scripts then use random token documents.
     """
+    _RUN_CONTEXT["latent_basis"] = None
     if str(model_dir) == TINY_RANDOM:
         return tiny_random_model(device), None
     model = load_checkpoint(model_dir, device=device, dtype=torch.bfloat16)
+    stored = load_basis(model_dir) if basis and not os.environ.get("MLAKV_NO_BASIS") else None
+    if stored is not None:
+        model.set_latent_basis(*stored)
+        _RUN_CONTEXT["latent_basis"] = stored[1]
+        print(f"latent basis: {stored[1]}", flush=True)
     tokenizer = TextTokenizer(model_dir, bos_token_id=model.config.bos_token_id)
     return model, tokenizer
 
@@ -71,6 +89,20 @@ def documents_for(model: MLATransformer, tokenizer: TextTokenizer | None, split:
     from mlakv.data.text import tokenized_articles
 
     return tokenized_articles(tokenizer, split, max_articles)
+
+
+def check_same_basis(table, model: MLATransformer) -> None:
+    """Refuse a sensitivity table that was measured in another latent basis than the model uses.
+
+    The loss a quantiser causes depends on the basis of the latents, so a
+    table and a model only belong together if they agree on it.
+    """
+    if table is None:
+        return
+    measured, used = table.meta.get("latent_basis"), model.latent_basis_meta
+    if measured != used:
+        raise ValueError(f"the sensitivity table was measured with latent basis {measured}, "
+                         f"the model uses {used}: calibrate again")
 
 
 def model_tag(model_dir: str | Path) -> str:
@@ -105,6 +137,7 @@ def write_rows(path: str | Path, rows: Iterable[dict], meta: dict | None = None)
         writer.writerows(rows)
     os.replace(tmp, path)
     info = environment()
+    info.update(_RUN_CONTEXT)
     info["meta"] = meta or {}
     path.with_name(path.stem + "_env.json").write_text(json.dumps(info, indent=2, default=str) + "\n")
     return path

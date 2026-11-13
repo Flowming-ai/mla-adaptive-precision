@@ -130,6 +130,23 @@ class MLATransformer(nn.Module):
         )
         if device is not None:
             self.rope.to(device)
+        self.latent_basis: list | None = None  # per-layer LayerBasis, see set_latent_basis
+        self.latent_basis_meta: dict | None = None
+
+    def set_latent_basis(self, bases: Sequence | None, meta: dict | None = None) -> None:
+        """Keep the cache entries of every layer in the given basis (``None``: reference basis).
+
+        See :mod:`mlakv.model.basis`.  The function the model computes does not
+        change; the latents handed to a cache backend and to a read
+        specification do.  ``meta`` describes how the bases were made and is
+        copied into the metadata of result files.
+        """
+        if bases is not None and len(bases) != len(self.layers):
+            raise ValueError("one basis per layer is required")
+        for i, layer in enumerate(self.layers):
+            layer.self_attn.set_basis(None if bases is None else bases[i])
+        self.latent_basis = None if bases is None else list(bases)
+        self.latent_basis_meta = None if bases is None else dict(meta or {})
 
     @property
     def dtype(self) -> torch.dtype:
