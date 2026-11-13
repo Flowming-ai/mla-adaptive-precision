@@ -1,0 +1,102 @@
+"""Helpers shared by the experiment scripts (model loading, result files)."""
+
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+from typing import Iterable
+
+import torch
+
+from mlakv.config import MLAConfig
+from mlakv.data.text import TextTokenizer
+from mlakv.model.loader import load_checkpoint
+from mlakv.model.transformer import MLATransformer
+from mlakv.policy.plan import CacheGeometry
+from mlakv.utils.env import environment
+
+REPO = Path(__file__).resolve().parents[3]
+RESULTS = REPO / "results"
+
+
+TINY_RANDOM = "tiny-random"
+
+
+def tiny_random_model(device: str = "cuda", seed: int = 0) -> MLATransformer:
+    """A randomly initialised miniature model for smoke-testing the experiment scripts.
+
+    It has the cache widths of DeepSeek-V2-Lite's little brother used in the
+    unit tests, but 64-token pages work with it.  Results obtained with it are
+    meaningless as measurements; it only proves that a script runs end to end.
+    """
+    from mlakv.config import tiny_test_config
+
+    config = tiny_test_config()
+    config.kv_lora_rank, config.qk_rope_head_dim = 128, 64  # wide enough for 2-bit streams
+    torch.manual_seed(seed)
+    model = MLATransformer(config, device=device, dtype=torch.bfloat16).eval()
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if "norm" in name:
+                p.uniform_(0.5, 1.5)
+            else:
+                p.normal_(0.0, 0.2)
+    return model.requires_grad_(False)
+
+
+def load_model(model_dir: str | Path, device: str = "cuda") -> tuple[MLATransformer, TextTokenizer | None]:
+    """Load a checkpoint in bfloat16 together with its tokenizer.
+
+    The special name ``tiny-random`` returns :func:`tiny_random_model` and no
+    tokenizer; scripts then use random token documents.
+    """
+    if str(model_dir) == TINY_RANDOM:
+        return tiny_random_model(device), None
+    model = load_checkpoint(model_dir, device=device, dtype=torch.bfloat16)
+    tokenizer = TextTokenizer(model_dir, bos_token_id=model.config.bos_token_id)
+    return model, tokenizer
+
+
+def documents_for(model: MLATransformer, tokenizer: TextTokenizer | None, split: str,
+                  max_articles: int | None = None, seed: int = 0) -> list[torch.Tensor]:
+    """Tokenised WikiText-103 articles, or random token documents for the smoke model."""
+    if tokenizer is None:
+        g = torch.Generator().manual_seed(seed + hash(split) % 1000)
+        return [torch.randint(2, model.config.vocab_size, (20000,), generator=g) for _ in range(8)]
+    from mlakv.data.text import tokenized_articles
+
+    return tokenized_articles(tokenizer, split, max_articles)
+
+
+def model_tag(model_dir: str | Path) -> str:
+    """File-name friendly model name, e.g. ``deepseek-v2-lite``."""
+    return Path(model_dir).name.lower().replace("_", "-")
+
+
+def geometry_of(config: MLAConfig, content_group: int = 64) -> CacheGeometry:
+    """Cache geometry of a model.  ``content_group = 0`` means one scale per token
+    for the content latent (the group is the whole latent, whatever its width)."""
+    d_c, d_r = config.kv_lora_rank, config.qk_rope_head_dim
+    group = d_c if content_group in (0, None) or content_group > d_c else content_group
+    return CacheGeometry(d_c, d_r, content_group=group, rope_group=min(64, d_r))
+
+
+def write_rows(path: str | Path, rows: Iterable[dict], meta: dict | None = None) -> Path:
+    """Write ``rows`` as CSV and the run's environment (plus ``meta``) next to it as JSON."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = list(rows)
+    fields: list[str] = []
+    for row in rows:
+        for key in row:
+            if key not in fields:
+                fields.append(key)
+    with path.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+    info = environment()
+    info["meta"] = meta or {}
+    path.with_name(path.stem + "_env.json").write_text(json.dumps(info, indent=2, default=str) + "\n")
+    return path
