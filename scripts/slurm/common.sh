@@ -20,6 +20,11 @@
 # a job runs it; another job skips it ("BUSY") and goes on with the next
 # unfinished stage.  A lock whose job no longer exists is ignored.
 #
+# While the file PAUSE_<pipeline> exists no further stage is started; the
+# stages that are passed over count as unfinished, so the job then waits for
+# RETRY_<pipeline> like after a failure.  It is how a pipeline is held after a
+# stage whose result decides how the later stages are configured.
+#
 # `finish` ends a pipeline.  If stages failed, it waits a limited time for the
 # file RETRY_<pipeline> (created by hand after the cause was fixed and the code
 # was synchronised) and then starts another pass, in which only the unfinished
@@ -56,6 +61,11 @@ alive() {  # alive <job>: does that job (Slurm job id, or process id outside Slu
 stage() {  # stage <name> <command...>
     local name=$1; shift
     if [ -n "$ONLY" ] && [[ " $ONLY " != *" $name "* ]]; then
+        return 0
+    fi
+    if [ -e "$ROOT/PAUSE_$PIPELINE" ] && [ ! -e "$DONE/$name" ]; then
+        echo "=== PAUSED $name ($ROOT/PAUSE_$PIPELINE exists)"
+        SKIPPED="$SKIPPED paused:$name"
         return 0
     fi
     if [ -z "$FORCE" ] && [ -e "$DONE/$name" ]; then
