@@ -112,3 +112,5 @@ def test_perplexity_comparison(tiny_model):
     assert position_buckets(100, (10, 50, 500)) == [("0-10", slice(0, 10)), ("10-50", slice(10, 50)), ("50-100", slice(50, 100))]
     same = compare(base, base)
     assert same["dnll"] == 0.0 and same["ppl_ratio"] == 1.0
+    assert same["changed"] == 0.0 and same["max_abs_dnll"] == 0.0
+    assert 0.0 < row["changed"] <= 1.0 and row["max_abs_dnll"] >= row["abs_dnll"] > 0.0

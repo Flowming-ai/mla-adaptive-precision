@@ -336,9 +336,16 @@ def fig_static_quality(model: str, group: int) -> bool:
         return sub
 
     names = list(d.index)
-    uniform = draw([n for n in names if d.family[n] == "uniform"], "uniform", GREY, "o")
-    draw([n for n in names if n.startswith("opt@")], "static optimum", ORANGE, "s", line="none", hollow=True)
-    draw([n for n in names if n.startswith("ladder@")], "ladder (ours)", BLUE, "o", zorder=3)
+    # Three ladders evaluated at the same budgets: without sensitivities (it passes
+    # through the uniform plans), from the table entry by entry, and from the
+    # pooled estimates.  The uniform plans are marked and named on top.
+    draw([n for n in names if n.startswith("flat-ladder@")], "ladder without sensitivities", GREY, "o", size=2.2)
+    draw([n for n in names if n.startswith("nopool-ladder@")], "ladder, entries one by one", ORANGE, "s",
+         line=(0, (3, 1.5)), hollow=True, size=2.6)
+    draw([n for n in names if n.startswith("ladder@")], "ladder, pooled estimates (ours)", BLUE, "o", zorder=3,
+         size=2.6)
+    uniform = draw([n for n in names if d.family[n] == "uniform"], "uniform plans", GREY, "D", line="none",
+                   size=3.6, zorder=4)
     draw(["snapmla"], "SnapMLA format", BLACK, "*", line="none", size=5.5)
     draw(["quantmla-rtn-C4R4", "quantmla-rtn-C2R4"], "QuantMLA-RTN", BLACK, "^", line="none")
     draw(["quarot-C4R4", "quarot-C2R4"], "QuaRot (QuantMLA's)", BLACK, "v", line="none", hollow=True)

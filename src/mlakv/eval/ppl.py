@@ -57,6 +57,13 @@ def compare(
     Returns the mean loss, perplexity, mean paired increase and its standard
     error over the positions after ``skip_first``, plus the increase per
     position bucket (context length the queries had).
+
+    ``changed`` (share of tokens whose loss is not bit-identical),
+    ``abs_dnll`` (mean absolute change) and ``max_abs_dnll`` describe how the
+    individual tokens moved.  They matter for reading the mean: in a bfloat16
+    model a read that changes no value at all (the ``null-read``
+    configuration) moves almost every token, and the mean of those movements
+    is the resolution below which a loss increase means nothing.
     """
     b, o = base[:, skip_first:], other[:, skip_first:]
     diff = (o - b).flatten()
@@ -68,6 +75,9 @@ def compare(
         "dnll": diff.mean().item(),
         "dnll_se": diff.std(unbiased=True).item() / math.sqrt(n) if n > 1 else float("nan"),
         "ppl_ratio": math.exp(diff.mean().item()),
+        "changed": (diff != 0).double().mean().item(),
+        "abs_dnll": diff.abs().mean().item(),
+        "max_abs_dnll": diff.abs().max().item(),
     }
     for name, sl in position_buckets(base.shape[1], bucket_edges):
         d = (other[:, sl] - base[:, sl]).flatten()
