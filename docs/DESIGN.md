@@ -432,8 +432,12 @@ The time scale of a workload is tied to the machine it runs on. Before the
 runs, the experiment measures the *service time* of one full batch of
 simultaneous requests on the exact cache without memory pressure (after
 compiling all kernels and one discarded warm-up run). The arrival rate is a
-fixed fraction of the resulting capacity (offered load 0.8 by default) and the
-budget trace changes every few service times. The same script therefore
+fixed fraction of the resulting capacity and the budget trace changes every
+few service times. The default offered load is 0.6: under the dips trace
+(budget at 35% for 40% of the time) the exact cache then has capacity to spare
+on average (0.74) and is overloaded only during the dips. At 0.8, the value of
+the first runs, its queue grew for the whole run and the latency percentiles
+measured the length of the run. The same script therefore
 produces a comparable experiment on a 16 GB card with the small model and on an
 H200 with DeepSeek-V2-Lite, and every policy of a seed sees the same arrivals
 and the same budget trace.
