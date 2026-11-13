@@ -4,8 +4,10 @@ A candidate is a codec for one path of one layer, given by a short name:
 
 ``<rule><bits>.g<group>[.<basis>]``  for the content latent
     rule: ``rise`` (nested mid-rise codes), ``tread`` (nested mid-tread codes),
-    ``arise`` (mid-rise over the range ``[min, max]`` of the group) or
-    ``affine`` (the quantiser of QuantMLA); group: coordinates per scale
+    ``arise`` (mid-rise over the range ``[min, max]`` of the group), ``crise``
+    (2 bits only: mid-rise over the inner three quarters of the range, still a
+    function of the 4-bit code) or ``affine`` (the quantiser of QuantMLA);
+    group: coordinates per scale
     (``g512`` stands for one scale per token whatever the width of the
     latent); basis: ``eq`` (every channel divided by its root-mean-square
     value), ``had`` (randomised Hadamard rotation), ``eqhad`` (both) or
@@ -62,6 +64,37 @@ class NestedRange(Codec):
         return (dim // self._group(dim)) * 4  # two float16 numbers per group
 
 
+@dataclass(frozen=True)
+class NestedClip2(Codec):
+    """Two-bit mid-rise code over the inner three quarters of the range.
+
+    The 2-bit level of the nested codes shares the range ``s`` of the finer
+    levels, which is wide for four levels: for a Gaussian vector of 512
+    coordinates the largest coordinate is 3.2 standard deviations, and the best
+    uniform four-level code has a step of one standard deviation, not 1.6.
+    This variant uses the step ``3 s / 8``.  Its thresholds are cell boundaries
+    of the 4-bit code (``u_2 = clamp((u_4 - 2) // 3, 0, 3)``), so it is nested
+    in the same sense as the other levels; values beyond ``0.75 s`` are clipped.
+    """
+
+    name: str = "c2"
+    bits: int = 2
+    group: int = 64
+
+    def _group(self, dim: int) -> int:
+        return min(self.group, dim)
+
+    def qdq(self, x: torch.Tensor) -> torch.Tensor:
+        xg = _grouped(_work(x), self._group(x.shape[-1]))
+        s = _round_to(xg.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6), torch.float16)
+        u4 = torch.floor((xg / s + 1.0) * 8.0).clamp_(0, 15)  # the 4-bit code of the nested family
+        u2 = torch.div(u4 - 2, 3, rounding_mode="floor").clamp_(0, 3)
+        return ((2 * u2 + 1 - 4) * (0.1875 * s)).reshape(x.shape).to(x.dtype)
+
+    def metadata_bytes(self, dim: int) -> int:
+        return (dim // self._group(dim)) * 2
+
+
 def _rule_and_bits(token: str) -> tuple[str, int]:
     return token.rstrip("0123456789"), int(token.lstrip("abcdefghijklmnopqrstuvwxyz"))
 
@@ -74,6 +107,10 @@ def base_codec(rule: str, bits: int, group: int) -> Codec:
         return NestedInt(f"i{bits}", bits, group, tread=True)
     if rule == "arise":
         return NestedRange(f"r{bits}", bits, group)
+    if rule == "crise":
+        if bits != 2:
+            raise ValueError("the clipped code is defined for 2 bits only")
+        return NestedClip2("c2", 2, group)
     if rule == "affine":
         return AffineInt(f"a{bits}", bits, group)
     raise ValueError(rule)
@@ -140,9 +177,10 @@ CONTENT = [f"{rule}{bits}.g{group}{basis}"
                ("rise", 512, ".had"), ("rise", 64, ".had"), ("tread", 512, ".had"),
                ("tread", 64, ".had"), ("rise", 512, ".eqhad"), ("rise", 512, ".nhad"),
                ("affine", 64, ".had"), ("affine", 64, ".nhad"))]
-CONTENT += ["tread8.g512", "rise8.g512.had"]
+CONTENT += ["tread8.g512", "rise8.g512.had", "crise2.g512.had", "crise2.g64.had"]
 #: The RoPE candidates of the study.
 ROPE = [f"R:{rule}{bits}{rest}" for bits in (4, 2)
         for rule, rest in (("rise", ""), ("tread", ""), ("affine", ""), ("rise", ".eq"), ("tread", ".eq"),
                            ("arise", ""), ("rise", ".g16"), ("tread", ".g16"), ("arise", ".g16"),
                            ("rise", ".had"), ("tread", ".had"), ("affine", ".had"), ("rise", ".g16.had"))]
+ROPE += ["R:crise2.had"]
