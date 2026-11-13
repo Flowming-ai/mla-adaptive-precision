@@ -1,0 +1,26 @@
+{
+  "python": "3.12.14",
+  "platform": "Linux-7.0.0-42-generic-x86_64-with-glibc2.43",
+  "cpu": "AMD Ryzen 7 7800X3D 8-Core Processor",
+  "torch": "2.15.0+cu132",
+  "cuda_runtime": "13.2",
+  "triton": "3.9.0",
+  "git_commit": "308f9b8f550a55cd6b1c40f0e091e9fe0527278c",
+  "git_dirty": true,
+  "gpu": "NVIDIA GeForce RTX 5060 Ti",
+  "gpu_memory_gib": 15.5,
+  "gpu_compute_capability": "12.0",
+  "gpu_sm_count": 36,
+  "nvidia_driver": [
+    "580.178.04"
+  ],
+  "meta": {
+    "batch": 8,
+    "contexts": [
+      4096,
+      16384
+    ],
+    "content_group": 512,
+    "reps": 5
+  }
+}

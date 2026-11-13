@@ -17,7 +17,8 @@ Layout
   as bfloat16 (``bits == 16``) or as nested integer codes with 8, 4 or 2 bits;
   integer pages have a companion *scale page* (one float16 per token and group)
   that is allocated when the page is first quantised and survives later
-  demotions unchanged.
+  demotions unchanged.  A demotion rewrites a page **in place** and returns the
+  unused tail of its block, so pages never move.
 * **Page tables** - for every (layer, path, sequence slot, page index) the
   arena offset of the payload and of the scale page, mirrored on the GPU for
   the kernels, plus the bit width on the host for the control logic.
@@ -532,53 +533,62 @@ class ArenaCache:
         """Lower the precision of ``pages`` (``(seq_id, page)`` pairs) of one layer and path.
 
         Pages that already have ``to_bits`` or fewer bits are skipped.  Returns
-        the number of bytes freed.  Destination pages are allocated before the
-        source pages are released, so a conversion may exceed the byte budget
-        for a moment; the allocator is told to permit that because the
-        conversion is exactly how the cache gets back under its budget.
+        the number of bytes freed.
+
+        The conversion is done **in place**: the kernel overwrites the start of
+        each page's block with the smaller representation and the block is then
+        shrunk, which returns its tail to the allocator.  Page addresses do not
+        change and no free memory is needed, so a cache that is exactly at its
+        budget can still be demoted.  The only allocation is the scale page a
+        page receives when it is quantised for the first time (2 bytes per
+        token and scale group).
         """
         p = PATH_INDEX.get(path, path)
         if to_bits not in (8, 4, 2):
             raise ValueError("target precision must be 8, 4 or 2 bits")
-        groups: dict[int, list[tuple[int, int]]] = defaultdict(list)
-        for seq_id, page in pages:
-            index = self._slot_of[seq_id]
-            slot = self._slots[index]
-            # The last allocated page is the tail page: it receives the next
-            # tokens and the kernels read it as bfloat16, so it stays exact even
-            # at the moment it happens to be full.
-            if page >= slot.num_pages - 1:
-                raise ValueError(f"page {page} of sequence {seq_id} is the tail page")
-            current = int(self.bits[layer, p, index, page])
-            if current > to_bits:
-                groups[current].append((index, page))
-        if not groups:
+        if not len(pages):
+            return 0
+        pairs = np.asarray(pages, dtype=np.int64).reshape(-1, 2)
+        slot_of = self._slot_of
+        index = np.fromiter((slot_of[s] for s in pairs[:, 0].tolist()), dtype=np.int64, count=len(pairs))
+        page = pairs[:, 1]
+        # The last allocated page is the tail page: it receives the next tokens
+        # and the kernels read it as bfloat16, so it stays exact even at the
+        # moment it happens to be full.
+        last = np.fromiter((self._slots[i].num_pages - 1 for i in index.tolist()), dtype=np.int64, count=len(pairs))
+        if (page >= last).any():
+            bad = int(np.flatnonzero(page >= last)[0])
+            raise ValueError(f"page {int(page[bad])} of sequence {int(pairs[bad, 0])} is the tail page")
+        current = self.bits[layer, p, index, page]
+        todo = current > to_bits
+        if not todo.any():
             return 0
         if self.profile:
             torch.cuda.synchronize()
             t0 = time.perf_counter()
         self._flush_tables()
         before = self.alloc.used_bytes
-        budget = self.alloc.budget_bytes
-        self.alloc.budget_bytes = self.alloc.capacity_bytes  # see docstring
         dst_bytes = self.page_bytes(p, to_bits)
-        touched: set[int] = set()
-        for from_bits, items in groups.items():
-            src_bytes = self.page_bytes(p, from_bits)
-            rows = []
-            release = []
-            for index, page in items:
-                src = int(self.off[layer, p, index, page])
-                dst = self.alloc.alloc(dst_bytes)
-                soff = int(self.soff[layer, p, index, page])
-                if from_bits == 16:
-                    soff = self.alloc.alloc(self.scale_page_bytes(p))
-                rows.append([src, dst, soff, 0])
-                release.append(src)
-                self._set_entry(layer, p, index, page, dst, soff)
-                self.bits[layer, p, index, page] = to_bits
-                touched.add(index)
-            worklist = torch.tensor(rows, dtype=torch.int32, device=self.device)
+        for from_bits in np.unique(current[todo]).tolist():
+            sel = todo & (current == from_bits)
+            idx, pg = index[sel], page[sel]
+            n = int(sel.sum())
+            blocks = self.off[layer, p, idx, pg]
+            rows = np.zeros((n, 2), dtype=np.int32)
+            rows[:, 0] = blocks
+            if from_bits == 16:
+                # First quantisation: the page gets its scale page.  This small
+                # allocation is the only memory a demotion ever asks for; it is
+                # exempt from the budget because the page it belongs to shrinks
+                # by far more in the same call.
+                scale_blocks = np.asarray(
+                    self.alloc.alloc_many(self.scale_page_bytes(p), n, enforce_budget=False), dtype=np.int32
+                )
+                rows[:, 1] = scale_blocks
+                self.soff[layer, p, idx, pg] = scale_blocks
+                dev = lambda a: torch.from_numpy(np.ascontiguousarray(a)).to(self.device)  # noqa: E731
+                self.tab[layer, p, 1, dev(idx), dev(pg)] = dev(scale_blocks)
+            worklist = torch.from_numpy(rows).to(self.device)
             if self.profile:
                 torch.cuda.synchronize()
                 k0 = time.perf_counter()
@@ -596,15 +606,15 @@ class ArenaCache:
             if self.profile:
                 torch.cuda.synchronize()
                 self.stats.kernel_seconds += time.perf_counter() - k0
-            for src in release:
-                self.alloc.free(src)
-            self.stats.pages += len(items)
-            self.stats.bytes_read += len(items) * src_bytes
-            self.stats.bytes_written += len(items) * dst_bytes
-        self.alloc.budget_bytes = budget
-        self._flush_tables()
-        for index in touched:
-            self._slots[index].layout_version += 1
+            shrink = self.alloc.shrink
+            for block in blocks.tolist():  # return the tail of every block
+                shrink(block, dst_bytes)
+            self.bits[layer, p, idx, pg] = to_bits
+            self.stats.pages += n
+            self.stats.bytes_read += n * self.page_bytes(p, from_bits)
+            self.stats.bytes_written += n * dst_bytes
+        for i in np.unique(index[todo]).tolist():
+            self._slots[i].layout_version += 1
         freed = before - self.alloc.used_bytes
         self.stats.bytes_freed += freed
         self.stats.events += 1
