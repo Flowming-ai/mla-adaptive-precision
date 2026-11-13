@@ -20,3 +20,7 @@ __pycache__/
 
 # Generated summary tables
 results/tables/
+
+# resumable experiments keep their state next to the results
+results/*_state.pt
+results/smoke/

@@ -19,8 +19,8 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import Iterable, Iterator
 
 import torch
 
@@ -30,6 +30,25 @@ from mlakv.model.transformer import MLATransformer
 # model.layers.<i>.mlp.experts.<e>.<gate|up|down>_proj.weight
 _EXPERT_RE = re.compile(r"^layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate|up|down)_proj\.weight$")
 _ROUTER_RE = re.compile(r"^layers\.(\d+)\.mlp\.gate\.weight$")
+
+
+def map_reference_name(name: str) -> tuple[str, int | None, bool]:
+    """Translate one parameter name of the reference checkpoint into ours.
+
+    Returns ``(our_name, expert, transposed)``.  ``expert`` is the index into
+    the first dimension of a stacked expert tensor (``None`` for every other
+    parameter) and ``transposed`` says that the checkpoint matrix has to be
+    transposed before it is stored (the expert down projections).
+    """
+    name = name.removeprefix("model.")
+    if m := _EXPERT_RE.match(name):
+        layer, expert, kind = int(m.group(1)), int(m.group(2)), m.group(3)
+        ours = f"layers.{layer}.mlp." + {"gate": "w_gate", "up": "w_up", "down": "w_down_t"}[kind]
+        # The down projection is stored transposed: [I, D] instead of [D, I].
+        return ours, expert, kind == "down"
+    if m := _ROUTER_RE.match(name):
+        return f"layers.{m.group(1)}.mlp.gate_weight", None, False
+    return name, None, False
 
 
 @torch.no_grad()
@@ -44,30 +63,18 @@ def copy_reference_weights(
     """
     params = dict(model.named_parameters())
     written: set[str] = set()
-    for name, tensor in named_tensors:
-        name = name.removeprefix("model.")
-        if m := _EXPERT_RE.match(name):
-            layer, expert, kind = int(m.group(1)), int(m.group(2)), m.group(3)
-            target_name = f"layers.{layer}.mlp." + {
-                "gate": "w_gate",
-                "up": "w_up",
-                "down": "w_down_t",
-            }[kind]
-            target = params[target_name][expert]
-            # The down projection is stored transposed: [I, D] instead of [D, I].
-            source = tensor.T if kind == "down" else tensor
-            target.copy_(source.to(device=target.device, dtype=target.dtype))
-            written.add(f"{target_name}[{expert}]")
-            continue
-        if m := _ROUTER_RE.match(name):
-            name = f"layers.{m.group(1)}.mlp.gate_weight"
+    for reference_name, tensor in named_tensors:
+        name, expert, transposed = map_reference_name(reference_name)
         if name not in params:
-            raise KeyError(f"checkpoint tensor {name!r} has no counterpart in the model")
-        target = params[name]
-        if target.shape != tensor.shape:
-            raise ValueError(f"{name}: checkpoint {tuple(tensor.shape)} vs model {tuple(target.shape)}")
-        target.copy_(tensor.to(device=target.device, dtype=target.dtype))
-        written.add(name)
+            raise KeyError(f"checkpoint tensor {reference_name!r} has no counterpart in the model")
+        target = params[name] if expert is None else params[name][expert]
+        source = tensor.T if transposed else tensor
+        if target.shape != source.shape:
+            raise ValueError(
+                f"{reference_name}: checkpoint {tuple(tensor.shape)} vs model {tuple(target.shape)}"
+            )
+        target.copy_(source.to(device=target.device, dtype=target.dtype))
+        written.add(name if expert is None else f"{name}[{expert}]")
     return written
 
 

@@ -6,7 +6,7 @@ import torch
 
 from mlakv.config import small_mla_config
 from mlakv.model.loader import load_checkpoint, save_checkpoint
-from mlakv.model.train import lm_loss, training_logits
+from mlakv.model.train import lm_loss, lm_loss_backward, training_logits
 from mlakv.model.transformer import MLATransformer
 
 
@@ -47,3 +47,17 @@ def test_checkpoint_round_trip(tmp_path):
     ids = torch.randint(0, 97, (1, 16), generator=torch.Generator().manual_seed(5))
     assert torch.equal(model(ids), again(ids))
     assert again.lm_head.weight is again.embed_tokens.weight
+
+
+def test_chunked_backward_gives_the_same_gradients():
+    """The memory-bounded loss/backward equals the plain one (value and all gradients)."""
+    model = _small(seed=6)
+    ids = torch.randint(0, 97, (3, 25), generator=torch.Generator().manual_seed(7))
+    loss = lm_loss(model, ids)
+    loss.backward()
+    reference = {n: p.grad.clone() for n, p in model.named_parameters()}
+    model.zero_grad()
+    value = lm_loss_backward(model, ids, chunk_tokens=7)  # 72 positions in chunks of 7
+    assert abs(value - loss.item()) < 1e-12
+    for name, p in model.named_parameters():
+        assert torch.allclose(p.grad, reference[name], rtol=1e-9, atol=1e-12), name

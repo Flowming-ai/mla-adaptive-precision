@@ -39,8 +39,8 @@ from __future__ import annotations
 
 import time
 from collections import defaultdict
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import Iterable, Sequence
 
 import numpy as np
 import torch
@@ -586,7 +586,7 @@ class ArenaCache:
                 )
                 rows[:, 1] = scale_blocks
                 self.soff[layer, p, idx, pg] = scale_blocks
-                dev = lambda a: torch.from_numpy(np.ascontiguousarray(a)).to(self.device)  # noqa: E731
+                dev = lambda a: torch.from_numpy(np.ascontiguousarray(a)).to(self.device)
                 self.tab[layer, p, 1, dev(idx), dev(pg)] = dev(scale_blocks)
             worklist = torch.from_numpy(rows).to(self.device)
             if self.profile:

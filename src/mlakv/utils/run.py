@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import csv
 import json
+import os
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Iterable
 
 import torch
 
@@ -17,7 +18,10 @@ from mlakv.policy.plan import CacheGeometry
 from mlakv.utils.env import environment
 
 REPO = Path(__file__).resolve().parents[3]
-RESULTS = REPO / "results"
+# All experiment scripts write below this directory.  ``MLAKV_RESULTS`` redirects
+# them, which the smoke pipeline uses to keep its throw-away numbers apart from
+# the measurements in ``results/``.
+RESULTS = Path(os.environ.get("MLAKV_RESULTS") or REPO / "results")
 
 
 TINY_RANDOM = "tiny-random"

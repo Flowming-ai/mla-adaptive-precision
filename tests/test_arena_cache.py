@@ -114,9 +114,9 @@ def test_demoted_pages_match_reference(c_bits, r_bits):
     pair.step([0], n=100)  # 6 full pages + 4 tokens
     for layer in range(2):
         if c_bits != 16:
-            pair.demote(layer, "c", 0, range(0, 5), c_bits)
+            pair.demote(layer, "c", 0, range(5), c_bits)
         if r_bits != 16:
-            pair.demote(layer, "r", 0, range(0, 5), r_bits)
+            pair.demote(layer, "r", 0, range(5), r_bits)
     pair.check_storage(0)
     for _ in range(3):
         for out_a, out_r in pair.step([0]):
@@ -133,8 +133,8 @@ def test_stepwise_demotion_is_bit_identical_to_direct():
     for layer in range(2):
         for path in ("c", "r"):
             for bits in (8, 4, 2):
-                pair.demote(layer, path, 0, range(0, 3), bits)
-            pair.demote(layer, path, 1, range(0, 3), 2)
+                pair.demote(layer, path, 0, range(3), bits)
+            pair.demote(layer, path, 1, range(3), 2)
     pair.check_storage(0)
     pair.check_storage(1)
     for layer in range(2):
@@ -151,12 +151,12 @@ def test_mixed_precisions_and_batch_of_sequences():
         pair.step([seq], n=n)
     # sequence 0: old pages 2 bit, middle 4 bit / 8 bit RoPE, then 8 bit, recent exact
     for layer in range(2):
-        pair.demote(layer, "c", 0, range(0, 3), 2)
-        pair.demote(layer, "r", 0, range(0, 3), 4)
+        pair.demote(layer, "c", 0, range(3), 2)
+        pair.demote(layer, "r", 0, range(3), 4)
         pair.demote(layer, "c", 0, range(3, 6), 4)
         pair.demote(layer, "r", 0, range(3, 6), 8)
         pair.demote(layer, "c", 0, range(6, 8), 8)
-        pair.demote(layer, "c", 2, range(0, 4), 4)  # sequence 2: content only
+        pair.demote(layer, "c", 2, range(4), 4)  # sequence 2: content only
     pair.demote(1, "r", 2, range(1, 3), 2)  # one layer differs from the other
     for seq in (0, 1, 2):
         pair.check_storage(seq)
@@ -176,8 +176,8 @@ def test_integer_only_reads_are_tight():
     pair.add(0)
     pair.step([0], n=16 * 12 + 1)  # 12 full pages and a tail page holding one token
     for layer in range(2):
-        pair.demote(layer, "c", 0, range(0, 12), 8)
-        pair.demote(layer, "r", 0, range(0, 12), 8)
+        pair.demote(layer, "c", 0, range(12), 8)
+        pair.demote(layer, "r", 0, range(12), 8)
     for out_a, out_r in pair.step([0]):
         _close(out_a, out_r, TOL_INT)
 
@@ -190,7 +190,7 @@ def test_memory_accounting_and_freeing():
     per_page = PAGE * (64 + 16) * 2
     assert pair.arena.bytes_used() == 2 * 4 * per_page
     assert pair.arena.bytes_needed([0], 1) == 2 * per_page  # next token opens a page in both layers
-    freed = pair.demote(0, "c", 0, range(0, 2), 4)
+    freed = pair.demote(0, "c", 0, range(2), 4)
     # two content pages: 16*64*2 bytes -> 16*64/2 bytes + a 16*1*2 byte scale page
     assert freed == 2 * (PAGE * 64 * 2 - PAGE * 32 - PAGE * 2)
     assert pair.arena.demote(0, "c", [(0, 0)], 8) == 0  # precision never goes up
@@ -241,12 +241,12 @@ def test_wide_cache_dimensions():
         return arena.attend_and_append(0, q_c, q_r, c, r), ref.attend_and_append(0, q_c, q_r, c, r)
 
     both(64 * 9 + 5)
-    arena.demote(0, "c", [(0, p) for p in range(0, 3)], 2)
-    arena.demote(0, "r", [(0, p) for p in range(0, 3)], 4)
+    arena.demote(0, "c", [(0, p) for p in range(3)], 2)
+    arena.demote(0, "r", [(0, p) for p in range(3)], 4)
     arena.demote(0, "c", [(0, p) for p in range(3, 6)], 4)
     arena.demote(0, "c", [(0, p) for p in range(6, 8)], 8)
-    ref.set_page_codec(0, 0, "c", range(0, 3), I2)
-    ref.set_page_codec(0, 0, "r", range(0, 3), I4)
+    ref.set_page_codec(0, 0, "c", range(3), I2)
+    ref.set_page_codec(0, 0, "r", range(3), I4)
     ref.set_page_codec(0, 0, "c", range(3, 6), I4)
     ref.set_page_codec(0, 0, "c", range(6, 8), I8)
     c, r = arena.materialize(0, 0)
@@ -281,7 +281,7 @@ def test_one_scale_per_token_uses_the_folded_kernel_path(c_bits, r_bits):
         return arena.attend_and_append(0, q_c, q_r, c, r), ref.attend_and_append(0, q_c, q_r, c, r)
 
     both(64 * 6 + 3)
-    pages = range(0, 5)
+    pages = range(5)
     arena.demote(0, "c", [(0, p) for p in pages], c_bits)
     ref.set_page_codec(0, 0, "c", pages, NestedInt(f"i{c_bits}", c_bits, group=512))
     if r_bits != 16:

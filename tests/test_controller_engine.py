@@ -22,7 +22,7 @@ from mlakv.calib.sensitivity import (
     token_nll,
 )
 from mlakv.policy.controller import ControllerConfig, PrecisionController
-from mlakv.policy.plan import CacheGeometry, Plan, demotion_ladder, plan_after, uniform_ladder
+from mlakv.policy.plan import CacheGeometry, Plan, demotion_ladder, plan_after
 from mlakv.serve.engine import ServingEngine
 from mlakv.serve.metrics import percentile, summarize
 from mlakv.serve.workload import BudgetTrace, Request, make_requests, poisson_arrivals
@@ -185,7 +185,8 @@ def test_floor_limits_the_degradation(tiny_model, calibrated):
 def test_hysteresis_relaxes_only_after_sustained_headroom(tiny_model, calibrated):
     table, _ = calibrated
     ladder = demotion_ladder(table, _geometry(tiny_model.config))
-    _, cache, controller = _engine(tiny_model, ladder, raise_patience=5, raise_below=0.75)
+    _, cache, controller = _engine(tiny_model, ladder, raise_patience=5, raise_below=0.75,
+                                   relax_step=1)
     _fill(tiny_model, cache, 0, 100)
     cache.set_budget(0.7 * cache.bytes_used())
     controller.make_room(0)
@@ -210,6 +211,11 @@ def test_hysteresis_relaxes_only_after_sustained_headroom(tiny_model, calibrated
     bits_before = cache.page_bits(0, ladder[level - 1].layer, ladder[level - 1].path)
     controller.age([0])
     assert cache.page_bits(0, ladder[level - 1].layer, ladder[level - 1].path) == bits_before
+    # default behaviour: after sustained headroom the write plan is exact again at once
+    controller.cfg.relax_step = None
+    for _ in range(5):
+        controller.relax()
+    assert controller.level == 0
 
 
 # ----------------------------------------------------------------------

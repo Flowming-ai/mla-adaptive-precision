@@ -16,8 +16,8 @@ import torch.nn.functional as F
 from mlakv.model.transformer import MLATransformer
 
 
-def training_logits(model: MLATransformer, input_ids: torch.Tensor) -> torch.Tensor:
-    """Logits ``[B, T, vocab]`` with gradients; exact attention, no cache."""
+def training_hidden(model: MLATransformer, input_ids: torch.Tensor) -> torch.Tensor:
+    """Final normalised hidden states ``[B, T, D]`` with gradients; exact attention, no cache."""
     B, T = input_ids.shape
     positions = torch.arange(T, device=input_ids.device).unsqueeze(0).expand(B, T)
     x = model.embed_tokens(input_ids)
@@ -33,10 +33,48 @@ def training_logits(model: MLATransformer, input_ids: torch.Tensor) -> torch.Ten
         out = F.scaled_dot_product_attention(q, k, v.transpose(1, 2), is_causal=True, scale=attn.tau)
         x = x + attn.o_proj(out.transpose(1, 2).reshape(B, T, attn.num_heads * attn.d_v))
         x = x + layer.mlp(layer.post_attention_layernorm(x))
-    return model.lm_head(model.norm(x))
+    return model.norm(x)
+
+
+def _for_loss(logits: torch.Tensor) -> torch.Tensor:
+    """Logits in the precision the loss is computed in: float32, or float64 if they already are."""
+    return logits if logits.dtype == torch.float64 else logits.float()
+
+
+def training_logits(model: MLATransformer, input_ids: torch.Tensor) -> torch.Tensor:
+    """Logits ``[B, T, vocab]`` with gradients."""
+    return model.lm_head(training_hidden(model, input_ids))
 
 
 def lm_loss(model: MLATransformer, input_ids: torch.Tensor) -> torch.Tensor:
-    """Mean next-token cross-entropy of a batch ``[B, T]``."""
+    """Mean next-token cross-entropy of a batch ``[B, T]`` (all logits in memory at once)."""
     logits = training_logits(model, input_ids)
-    return F.cross_entropy(logits[:, :-1].reshape(-1, logits.shape[-1]).float(), input_ids[:, 1:].reshape(-1))
+    return F.cross_entropy(_for_loss(logits[:, :-1].reshape(-1, logits.shape[-1])), input_ids[:, 1:].reshape(-1))
+
+
+def lm_loss_backward(model: MLATransformer, input_ids: torch.Tensor, chunk_tokens: int = 2048) -> float:
+    """Compute the loss of :func:`lm_loss` and back-propagate it with bounded memory.
+
+    With a vocabulary of 100,000 entries the logits of one batch (for example
+    24 x 1024 positions in float32) take about 10 GB, and the softmax gradient
+    as much again.  This function never holds them all: it cuts the graph at
+    the final hidden states, pushes the positions through the output layer and
+    the loss ``chunk_tokens`` at a time - back-propagating each chunk
+    immediately, which accumulates the gradient of the output layer and of the
+    hidden states - and then back-propagates the collected hidden-state gradient
+    through the transformer once.  The gradients equal those of ``lm_loss``
+    (tested); returns the loss value.
+    """
+    hidden = training_hidden(model, input_ids)[:, :-1]  # positions that predict a next token
+    targets = input_ids[:, 1:].reshape(-1)
+    flat = hidden.reshape(-1, hidden.shape[-1])
+    leaf = flat.detach().requires_grad_(True)
+    count = targets.numel()
+    total = 0.0
+    for start in range(0, count, chunk_tokens):
+        logits = _for_loss(model.lm_head(leaf[start : start + chunk_tokens]))
+        loss = F.cross_entropy(logits, targets[start : start + chunk_tokens], reduction="sum") / count
+        loss.backward()  # frees this chunk's logits
+        total += loss.item()
+    flat.backward(leaf.grad)
+    return total

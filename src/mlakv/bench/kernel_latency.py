@@ -155,7 +155,7 @@ def measure_read(
         min_ms=times[0], cache_bytes=cache.bytes_used(),
         gb_per_s=cache.bytes_used() / (median * 1e-3) / 1e9,
     )
-    del cache
+    cache = None  # release the arena before the next configuration is built
     torch.cuda.empty_cache()
     return result
 
@@ -181,6 +181,6 @@ def measure_dense_torch(
         return torch.bmm(probs, keys[:, :, :dc])
 
     times = _time_ms(read, reps, warmup)
-    del keys
+    keys = None  # release the dense cache
     torch.cuda.empty_cache()
     return statistics.median(times)

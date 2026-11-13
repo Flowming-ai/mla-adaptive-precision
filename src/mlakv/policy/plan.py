@@ -37,9 +37,10 @@ Allocators
 from __future__ import annotations
 
 import json
+import math
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterator, Sequence
 
 from mlakv.quant.codecs import BF16, Codec, NestedInt
 
@@ -79,7 +80,7 @@ class Plan:
     r_bits: tuple[int, ...]
 
     @classmethod
-    def uniform(cls, num_layers: int, c_bits: int = 16, r_bits: int = 16) -> "Plan":
+    def uniform(cls, num_layers: int, c_bits: int = 16, r_bits: int = 16) -> Plan:
         return cls((c_bits,) * num_layers, (r_bits,) * num_layers)
 
     @property
@@ -89,7 +90,7 @@ class Plan:
     def bits(self, layer: int, path: str) -> int:
         return (self.c_bits if path == "c" else self.r_bits)[layer]
 
-    def with_bits(self, layer: int, path: str, bits: int) -> "Plan":
+    def with_bits(self, layer: int, path: str, bits: int) -> Plan:
         c, r = list(self.c_bits), list(self.r_bits)
         (c if path == "c" else r)[layer] = bits
         return Plan(tuple(c), tuple(r))
@@ -115,7 +116,7 @@ class Plan:
         return {"c_bits": list(self.c_bits), "r_bits": list(self.r_bits)}
 
     @classmethod
-    def from_json(cls, raw: dict) -> "Plan":
+    def from_json(cls, raw: dict) -> Plan:
         return cls(tuple(raw["c_bits"]), tuple(raw["r_bits"]))
 
 
@@ -143,7 +144,7 @@ class SensitivityTable:
         """Additive prediction of the loss increase of a whole plan."""
         return sum(self.loss(layer, path, bits) for layer, path, bits in plan.items())
 
-    def monotone(self) -> "SensitivityTable":
+    def monotone(self) -> SensitivityTable:
         """Copy in which fewer bits never cost less than more bits.
 
         Measured differences of nearly lossless settings are noisy and can come
@@ -159,6 +160,30 @@ class SensitivityTable:
                     out.delta[(layer, path, bits)] = running
         return out
 
+    def conservative(self, z: float = 2.0) -> SensitivityTable:
+        """Upper confidence bound ``max(delta, 0) + z * stderr``, made monotone in the bits.
+
+        The allocators use this table instead of the raw means.  Many entries,
+        the 8-bit ones in particular, are indistinguishable from zero; with raw
+        means such an item would be lowered "for free" all the way down as soon
+        as its noisy 2-bit estimate happened to be non-positive.  Charging every
+        entry its uncertainty makes a demotion that was not shown to be harmless
+        cost something, and it orders equally uncertain steps by the bytes they
+        save.  Reported loss predictions still use the raw means.
+        """
+        out = SensitivityTable(self.num_layers, {}, dict(self.stderr), dict(self.meta))
+        for layer in range(self.num_layers):
+            for path in PATHS:
+                running = 0.0
+                for bits in (8, 4, 2):
+                    key = (layer, path, bits)
+                    se = self.stderr.get(key, 0.0)
+                    se = 0.0 if math.isnan(se) else se  # NaN (single sample) counts as 0
+                    running = max(running, max(self.delta[key], 0.0) + z * se)
+                    out.delta[key] = running
+        out.meta["conservative_z"] = z
+        return out
+
     def save(self, path: str | Path) -> None:
         rows = [
             {"layer": l, "path": p, "bits": b, "delta": d, "stderr": self.stderr.get((l, p, b))}
@@ -169,7 +194,7 @@ class SensitivityTable:
         )
 
     @classmethod
-    def load(cls, path: str | Path) -> "SensitivityTable":
+    def load(cls, path: str | Path) -> SensitivityTable:
         raw = json.loads(Path(path).read_text())
         table = cls(raw["num_layers"], meta=raw.get("meta", {}))
         for row in raw["rows"]:
@@ -189,6 +214,7 @@ def optimal_static_plan(
     budget_bytes_per_token: float,
     allowed_bits: Sequence[int] = BITS,
     quantum: int = 2,
+    z: float = 0.0,
 ) -> Plan:
     """Plan with the smallest predicted loss whose size is within the budget.
 
@@ -196,9 +222,12 @@ def optimal_static_plan(
     are integers (bytes); ``quantum`` is a common divisor used to shrink the
     table of the dynamic programme (all sizes of the nested codecs are even).
 
+    ``z`` selects the table the loss is taken from: 0 uses the measured means,
+    a positive value their upper confidence bounds (:meth:`SensitivityTable.conservative`).
+
     Raises ``ValueError`` if even the smallest plan exceeds the budget.
     """
-    table = table.monotone()
+    table = table.conservative(z) if z > 0 else table.monotone()
     items = [(layer, path) for layer in range(table.num_layers) for path in PATHS]
     choices = []
     for layer, path in items:
@@ -287,6 +316,7 @@ def demotion_ladder(
     geometry: CacheGeometry,
     allowed_bits: Sequence[int] = BITS,
     min_bits: dict[str, int] | None = None,
+    z: float = 0.0,
 ) -> list[Step]:
     """All demotion steps of all items, cheapest (loss per byte) first.
 
@@ -294,8 +324,9 @@ def demotion_ladder(
     because the item's size/loss curve is replaced by its lower convex hull,
     on which slopes increase.  ``min_bits`` optionally stops the ladder of a
     path at a floor, e.g. ``{"r": 4}`` never stores RoPE keys with 2 bits.
+    ``z`` as in :func:`optimal_static_plan`.
     """
-    table = table.monotone()
+    table = table.conservative(z) if z > 0 else table.monotone()
     min_bits = min_bits or {}
     steps: list[Step] = []
     for layer in range(table.num_layers):

@@ -49,7 +49,10 @@ def environment() -> dict:
         info["triton"] = None
     repo = Path(__file__).resolve().parents[3]
     info["git_commit"] = _run(["git", "-C", str(repo), "rev-parse", "HEAD"])
-    info["git_dirty"] = bool(_run(["git", "-C", str(repo), "status", "--porcelain"]))
+    # Tracked files only: freshly written result files do not make the code "dirty".
+    info["git_dirty"] = bool(
+        _run(["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=no"])
+    )
     if torch.cuda.is_available():
         props = torch.cuda.get_device_properties(0)
         info["gpu"] = props.name
