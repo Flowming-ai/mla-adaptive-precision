@@ -13,9 +13,10 @@ our engine:
 * **token window** (QuantMLA): the first ``sink`` tokens and the most recent
   ``window`` tokens (including the query itself) are read exactly.
 * **page window** (our engine): tokens live in pages of ``page_size`` tokens.
-  The page that is currently being filled and the ``recent_pages`` pages before
-  it are exact, optionally also the first ``sink_pages`` pages.  This is what a
-  page-granular cache can implement without per-token bookkeeping.
+  For a query that is written to page ``q``, the pages ``q - recent_pages .. q``
+  are exact, optionally also the first ``sink_pages`` pages.  This is what a
+  page-granular cache can implement without per-token bookkeeping, and it is
+  exactly the rule of :class:`mlakv.policy.controller.PrecisionController`.
 """
 
 from __future__ import annotations
@@ -89,6 +90,11 @@ class StaticReadSpec:
         q_page = (q_pos // self.page_size).unsqueeze(1)
         k_page = (k_pos // self.page_size).unsqueeze(0)
         exact = (k_page >= q_page - self.recent_pages) | (k_page < self.sink_pages)
+        # The first token of a page is written while the previous page is still the
+        # last allocated one, which the cache always keeps exact.  (Redundant
+        # unless recent_pages == 0.)
+        opens_page = (q_pos % self.page_size == 0).unsqueeze(1)
+        exact |= opens_page & (k_page == q_page - 1)
         return (~exact).long()
 
 

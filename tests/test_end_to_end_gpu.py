@@ -118,3 +118,49 @@ def test_three_routes_agree(model, c_bits, r_bits):
     for layer in range(cfg.num_hidden_layers):
         for path, bits in (("c", c_bits), ("r", r_bits)):
             assert arena.page_bits(0, layer, path).tolist() == [bits] * 5 + [16, 16]
+
+
+def test_serving_engine_on_the_arena_cache(model):
+    """The engine runs on the GPU cache with real timing and agrees with the reference run.
+
+    Same requests, same adaptive controller, once on the arena (Triton kernels,
+    wall-clock) and once on the reference cache; the budget forces demotions.
+    """
+    from mlakv.policy.controller import ControllerConfig, PrecisionController
+    from mlakv.policy.plan import CacheGeometry, Plan, uniform_ladder
+    from mlakv.serve.engine import ServingEngine
+    from mlakv.serve.metrics import summarize
+    from mlakv.serve.workload import make_requests
+
+    cfg = model.config
+    geo = CacheGeometry(cfg.kv_lora_rank, cfg.qk_rope_head_dim)
+    ladder = uniform_ladder(cfg.num_hidden_layers, geo)
+    g = torch.Generator().manual_seed(0)
+    docs = [torch.randint(0, cfg.vocab_size, (400,), generator=g) for _ in range(4)]
+    requests = make_requests(docs, [0.0, 0.0, 0.0], [96], 60, seed=1)
+    budget = 2.2 * 156 * Plan.uniform(cfg.num_hidden_layers).bytes_per_token(geo)
+
+    def run(cache, clock_fn):
+        cache.set_budget(budget)
+        controller = PrecisionController(cache, ladder, geo, ControllerConfig(recent_pages=1))
+        engine = ServingEngine(model, cache, controller, max_batch=4, prefill_chunk=PAGE,
+                               clock_fn=clock_fn)
+        result = engine.run(requests)
+        return result, controller
+
+    arena = ArenaCache(cfg, 1 << 26, max_slots=4, max_tokens=512, page_size=PAGE,
+                       split_pages=2, unit_bytes=32)
+    res_a, ctl_a = run(arena, None)  # wall-clock
+    reference = ReferenceCache(cfg, page_size=PAGE, device="cuda", dtype=torch.bfloat16)
+    res_r, ctl_r = run(reference, lambda kind, n: {"decode": 1.0, "prefill": 0.0, "control": 0.0}[kind])
+
+    sum_a, sum_r = summarize(res_a), summarize(res_r)
+    assert sum_a["finished"] == sum_r["finished"] == 3 and sum_a["tokens"] == 180
+    assert sum_a["preemptions"] == 0 and ctl_a.level > 0
+    assert ctl_a.level == ctl_r.level  # the same control decisions on both caches
+    assert arena.bytes_used() == 0 and arena.stats.pages > 0
+    assert sum_a["tbt_p50"] > 0 and sum_a["makespan_s"] > 0
+    # losses: the typical token agrees closely (random bfloat16 model, see above)
+    nll_a = torch.tensor([x for r in res_a.records for x in r.nll])
+    nll_r = torch.tensor([x for r in res_r.records for x in r.nll])
+    assert (nll_a - nll_r).abs().median() < 0.05 * nll_r.abs().median()

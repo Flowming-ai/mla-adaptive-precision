@@ -31,7 +31,7 @@ import torch
 
 from mlakv.config import MLAConfig
 from mlakv.model.mla import latent_attention
-from mlakv.quant.codecs import BF16, Codec
+from mlakv.quant.codecs import BF16, Codec, NestedInt, group_size_for
 
 PATHS = ("c", "r")  # content latent, RoPE key
 
@@ -70,9 +70,16 @@ class ReferenceCache:
         page_size: int = 64,
         device: torch.device | str | None = None,
         dtype: torch.dtype = torch.bfloat16,
+        content_group: int | None = None,
     ) -> None:
         self.config = config
         self.page_size = page_size
+        self.page = page_size  # same attribute name as ArenaCache
+        self.groups = {
+            "c": content_group or group_size_for(config.kv_lora_rank),
+            "r": group_size_for(config.qk_rope_head_dim),
+        }
+        self.budget_bytes = float("inf")
         self.device = device
         self.dtype = dtype
         self.work_dtype = torch.float64 if dtype == torch.float64 else torch.float32
@@ -185,6 +192,51 @@ class ReferenceCache:
             exact = state.exact[path][lo:hi]
             state.view[path][lo:hi] = codec.qdq(exact.to(self.work_dtype))
             state.codecs[path][page] = codec
+
+    # ------------------------------------------------------------------
+    # Control interface shared with ArenaCache (used by the precision controller)
+    # ------------------------------------------------------------------
+    def sequences(self) -> list[int]:
+        return list(self._seqs)
+
+    def set_budget(self, budget_bytes: float) -> None:
+        self.budget_bytes = budget_bytes
+
+    def nested_codec(self, path: str, bits: int) -> Codec:
+        return BF16 if bits == 16 else NestedInt(f"i{bits}", bits, group=self.groups[path])
+
+    def page_bits(self, seq_id: int, layer: int, path: str) -> list[int]:
+        """Bit width of every page of one sequence, layer and path."""
+        return [codec.bits for codec in self._seqs[seq_id].layers[layer].codecs[path]]
+
+    def demote(
+        self, layer: int, path: str, pages: Sequence[tuple[int, int]], to_bits: int
+    ) -> int:
+        """Lower ``(seq_id, page)`` pairs of one layer and path to ``to_bits`` nested codes.
+
+        Mirrors :meth:`mlakv.cache.arena.ArenaCache.demote`: pages that already
+        have at most ``to_bits`` bits are skipped, the tail page is refused, and
+        the number of bytes freed is returned.
+        """
+        before = self.bytes_used()
+        codec = self.nested_codec(path, to_bits)
+        for seq_id, page in pages:
+            if page >= self.num_pages(seq_id) - 1:
+                raise ValueError(f"page {page} of sequence {seq_id} is the tail page")
+            if self._seqs[seq_id].layers[layer].codecs[path][page].bits > to_bits:
+                self.set_page_codec(seq_id, layer, path, [page], codec)
+        return before - self.bytes_used()
+
+    def bytes_needed(self, seq_ids: Sequence[int], new_tokens: int = 1) -> int:
+        """Bytes of new bfloat16 pages a step with ``new_tokens`` per sequence allocates."""
+        per_page = self.config.num_hidden_layers * sum(
+            self.page_bytes(p, BF16) for p in PATHS
+        )
+        pages = 0
+        for seq_id in seq_ids:
+            seq = self._seqs[seq_id]
+            pages += -(-(seq.length + new_tokens) // self.page_size) - self.num_pages(seq_id)
+        return pages * per_page
 
     # ------------------------------------------------------------------
     # Accounting
