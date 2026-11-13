@@ -160,9 +160,18 @@ def nested_encode(x: torch.Tensor, scale: torch.Tensor, bits: int, group: int) -
 
 
 def nested_decode(codes: torch.Tensor, scale: torch.Tensor, bits: int, group: int) -> torch.Tensor:
-    """Reconstruction ``((2u + 1) / 2^bits - 1) * s`` (bin centres of the mid-rise grid)."""
-    u = _grouped(codes, group).to(scale.dtype)
-    x = ((2.0 * u + 1.0) / float(1 << bits) - 1.0) * scale.unsqueeze(-1)
+    """Reconstruction ``((2u + 1) / 2^bits - 1) * s`` (bin centres of the mid-rise grid).
+
+    The value is computed the way the GPU kernels compute their operands, so
+    that simulation and kernels read *the same numbers*: the odd integer
+    ``2u + 1 - 2^bits`` (exact in float16) is multiplied by the float16 number
+    ``s / 2^bits`` and the product is rounded to float16.  Compared with exact
+    arithmetic this adds a relative error of at most ``2^-12``, far below the
+    quantisation step of even the 8-bit codes.
+    """
+    integer = 2.0 * _grouped(codes, group).to(scale.dtype) + 1.0 - float(1 << bits)
+    step = _round_to(scale / float(1 << bits), torch.float16)
+    x = _round_to(integer * step.unsqueeze(-1), torch.float16)
     return x.reshape(codes.shape)
 
 
