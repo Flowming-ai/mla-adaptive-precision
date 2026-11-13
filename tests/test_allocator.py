@@ -74,3 +74,44 @@ def test_budget_is_enforced_and_can_change():
     assert a.peak_bytes == 96 * KIB
     a.set_budget(10**12)  # clamped to the arena size
     assert a.budget_bytes == a.capacity_bytes
+
+
+def test_bulk_allocation_and_rollback():
+    a = BuddyAllocator(16 * 64 * KIB)
+    blocks = a.alloc_many(8 * KIB, 20)  # needs to split three 64 KiB blocks
+    assert len(set(blocks)) == 20 and a.used_bytes == 160 * KIB
+    assert all(a.block_bytes(b) == 8 * KIB for b in blocks)
+    a.check_invariants()
+    with pytest.raises(OutOfBudget):
+        a.alloc_many(64 * KIB, 100)  # the budget (here: the arena size) is checked first
+    with pytest.raises(OutOfArena):
+        a.alloc_many(64 * KIB, 100, enforce_budget=False)  # ... and a failure hands out nothing
+    assert a.used_bytes == 160 * KIB
+    a.check_invariants()
+    a.set_budget(200 * KIB)
+    with pytest.raises(OutOfBudget):
+        a.alloc_many(8 * KIB, 6)
+    assert len(a.alloc_many(8 * KIB, 6, enforce_budget=False)) == 6
+    for b in blocks:
+        a.free(b)
+    a.check_invariants()
+
+
+def test_shrinking_a_block_in_place():
+    """A page that is rewritten at lower precision keeps its address and returns its tail."""
+    a = BuddyAllocator(4 * 64 * KIB)
+    page = a.alloc(64 * KIB)
+    assert a.shrink(page, 32 * KIB) == 32 * KIB  # bfloat16 -> 8 bit
+    assert a.block_bytes(page) == 32 * KIB and a.used_bytes == 32 * KIB
+    assert a.shrink(page, 8 * KIB) == 24 * KIB  # 8 bit -> 2 bit, two halvings at once
+    assert a.used_bytes == 8 * KIB
+    a.check_invariants()
+    # the freed tail is usable immediately and sits right behind the kept prefix
+    other = a.alloc(8 * KIB)
+    assert other != page and a.shrink(page, 8 * KIB) == 0
+    with pytest.raises(ValueError):
+        a.shrink(page, 16 * KIB)
+    a.free(page)
+    a.free(other)
+    a.check_invariants()
+    assert a.used_bytes == 0 and len(a._free[a.max_order]) == 4

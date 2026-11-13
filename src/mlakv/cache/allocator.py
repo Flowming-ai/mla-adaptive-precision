@@ -120,6 +120,58 @@ class BuddyAllocator:
             order += 1
         self._free[order].add(offset)
 
+    def alloc_many(self, nbytes: int, count: int, enforce_budget: bool = True) -> list[int]:
+        """Allocate ``count`` blocks of ``nbytes``; all or nothing with respect to the budget."""
+        order = self.order_for(nbytes)
+        size = self.unit << order
+        if enforce_budget and self.used_bytes + count * size > self.budget_bytes:
+            raise OutOfBudget(
+                f"need {count * size} bytes, {self.used_bytes} of {self.budget_bytes} budget bytes in use"
+            )
+        free, order_of = self._free, self._order_of
+        out: list[int] = []
+        while len(out) < count:
+            exact = free[order]
+            while exact and len(out) < count:
+                out.append(exact.pop())
+            if len(out) == count:
+                break
+            k = order + 1
+            while k <= self.max_order and not free[k]:
+                k += 1
+            if k > self.max_order:
+                for offset in out:  # roll back: nothing is handed out
+                    free[order].add(offset)
+                raise OutOfArena(f"no free block of {size} bytes (arena fragmented or full)")
+            # Split one larger block into 2^(k - order) blocks of the wanted size.
+            base = free[k].pop()
+            exact.update(range(base, base + (1 << k), 1 << order))
+        for offset in out:
+            order_of[offset] = order
+        self.used_bytes += count * size
+        self.peak_bytes = max(self.peak_bytes, self.used_bytes)
+        return out
+
+    def shrink(self, offset: int, nbytes: int) -> int:
+        """Keep the first ``nbytes`` of the live block at ``offset`` and free the rest.
+
+        A block of order ``k`` that shrinks to order ``j`` releases its upper
+        halves: one block each of order ``k-1, k-2, ..., j``.  The data in the
+        kept prefix is untouched, so a page can be rewritten smaller *in place*
+        and return the remainder without ever needing a second block.  Returns
+        the number of bytes freed.
+        """
+        old = self._order_of[offset]
+        new = self.order_for(nbytes)
+        if new > old:
+            raise ValueError("a block cannot grow in place")
+        for k in range(old - 1, new - 1, -1):
+            self._free[k].add(offset + (1 << k))  # the buddy of the kept part is live: no merge
+        self._order_of[offset] = new
+        freed = (self.unit << old) - (self.unit << new)
+        self.used_bytes -= freed
+        return freed
+
     def block_bytes(self, offset: int) -> int:
         """Size in bytes of the live block at ``offset``."""
         return self.unit << self._order_of[offset]
