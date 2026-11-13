@@ -30,6 +30,10 @@
 # RETRY_<pipeline> like after a failure.  It is how a pipeline is held after a
 # stage whose result decides how the later stages are configured.
 #
+# A stage that waits (`after`) for a stage another job is running right now will
+# become runnable.  A job that has nothing else to do then walks the stage list
+# again after a pause instead of giving its GPU back to the queue.
+#
 # `finish` ends a pipeline.  If stages failed, it waits a limited time for the
 # file RETRY_<pipeline> (created by hand after the cause was fixed and the code
 # was synchronised) and then starts another pass, in which only the unfinished
@@ -48,10 +52,12 @@ DONE=$ROOT/done/$PIPELINE${GENERATION:+.$GENERATION}
 mkdir -p "$LOG" "$DONE"
 FAILED=""   # stages that ran and ended with a non-zero exit code
 PAUSED=""   # set when a stage was held back by PAUSE_<pipeline>: the job then waits for RETRY
+WAITING=""  # stages that wait for a stage another job is running at the moment
+WALK=${WALK:-1}
 SKIPPED=""  # stages whose inputs were missing
 BUSY=""     # stages that another job is running
 JOB=${SLURM_JOB_ID:-$$}
-echo "pipeline $PIPELINE, pass $PASS, logs in $LOG"
+echo "pipeline $PIPELINE, pass $PASS, walk $WALK, logs in $LOG"
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
 $PY -c "import torch, triton; print('torch', torch.__version__, 'triton', triton.__version__, 'cuda', torch.cuda.is_available())"
 
@@ -111,11 +117,15 @@ need() {  # need <file...>: succeeds only if all files exist
 }
 
 after() {  # after <stage...>: succeeds only if those stages have finished
-    local s
+    local s owner
     for s in "$@"; do
         if [ ! -e "$DONE/$s" ]; then
             echo "=== SKIP: stage $s has not finished yet"
             SKIPPED="$SKIPPED after:$s"
+            owner=$(cat "$DONE/$s.lock" 2> /dev/null)
+            if [ -n "$owner" ] && [ "$owner" != "$JOB" ] && alive "$owner"; then
+                WAITING="$WAITING $s"
+            fi
             return 1
         fi
     done
@@ -130,6 +140,12 @@ finish() {  # summary; another pass over the unfinished stages if one is request
         exit 0
     fi
     echo "=== failed:${FAILED:- none}; inputs missing:${SKIPPED:- none}; run by another job:${BUSY:- none}"
+    if [ -z "$FAILED" ] && [ -z "$PAUSED" ] && [ -n "$WAITING" ] && [ "$WALK" -lt "${MAX_WALKS:-120}" ]; then
+        echo "=== stages wait for$WAITING (run by another job): walking the list again in ${WALK_WAIT:-120} s"
+        sleep "${WALK_WAIT:-120}"
+        export PIPELINE PASS WALK=$((WALK + 1))
+        exec bash "$ROOT/repo/scripts/slurm/$PIPELINE.sh"
+    fi
     if [ -z "$FAILED" ] && [ -n "$BUSY" ] && [ -z "$PAUSED" ]; then
         echo "=== another job is working on this pipeline; this one ends here"
         exit 0
