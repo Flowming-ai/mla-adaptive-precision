@@ -15,6 +15,9 @@ exact cache, blue for our cache, orange for baselines.
 
 from __future__ import annotations
 
+import json
+import os
+import re
 import sys
 from pathlib import Path
 
@@ -26,7 +29,9 @@ import pandas as pd
 from matplotlib import font_manager
 
 REPO = Path(__file__).resolve().parents[1]
-RESULTS, FIGURES = REPO / "results", REPO / "figures"
+# MLAKV_RESULTS / MLAKV_FIGURES redirect input and output (used for smoke runs).
+RESULTS = Path(os.environ.get("MLAKV_RESULTS") or REPO / "results")
+FIGURES = Path(os.environ.get("MLAKV_FIGURES") or REPO / "figures")
 COL, WIDE = 3.45, 7.1  # inches
 
 BLACK, GREY, LIGHT = "#222222", "#8a8a8a", "#c9c9c9"
@@ -50,7 +55,7 @@ def setup_style() -> None:
 
 
 def save(fig, name: str) -> None:
-    FIGURES.mkdir(exist_ok=True)
+    FIGURES.mkdir(parents=True, exist_ok=True)
     fig.savefig(FIGURES / f"{name}.pdf", bbox_inches="tight", pad_inches=0.02)
     fig.savefig(FIGURES / f"{name}.png", bbox_inches="tight", pad_inches=0.02)
     plt.close(fig)
@@ -173,20 +178,208 @@ def fig_conversion_cost(gpu: str = "rtx5060ti") -> bool:
     return True
 
 
-FIGURES_ALL = {
-    "kernel_latency": fig_kernel_latency,
-    "conversion_cost": fig_conversion_cost,
+# ----------------------------------------------------------------------
+# Figure: quality of fixed configurations and per-layer sensitivities
+# ----------------------------------------------------------------------
+def _valid(d: pd.DataFrame) -> pd.DataFrame:
+    """Rows of a result file without the runs that ended in an error."""
+    return d[d["error"].isna()] if "error" in d.columns else d
+
+
+def fig_static_quality(model: str, group: int) -> bool:
+    """(a) loss increase versus cache bytes of all fixed configurations,
+    (b) measured sensitivity of every layer and path."""
+    f = RESULTS / f"static_quality_{model}_g{group}.csv"
+    sens_file = RESULTS / f"sensitivity_{model}_g{group}.json"
+    if not (f.exists() and sens_file.exists()):
+        return False
+    d = _valid(pd.read_csv(f)).set_index("config")
+    full = d.loc["bf16", "bytes_per_token"]
+    fig, axes = plt.subplots(1, 2, figsize=(WIDE, 2.2), gridspec_kw={"wspace": 0.27, "width_ratios": [1.25, 1.0]})
+
+    ax = axes[0]
+
+    def draw(names, label, colour, marker, line="-", hollow=False, annotate=False, size=3.4):
+        sub = d.loc[[n for n in names if n in d.index]].sort_values("bytes_per_token")
+        if sub.empty:
+            return
+        x = 100 * sub.bytes_per_token / full
+        ax.errorbar(x, sub.dnll, yerr=sub.dnll_se, color=colour, marker=marker, linestyle=line,
+                    markersize=size, markerfacecolor="white" if hollow else colour, capsize=1.5,
+                    elinewidth=0.6, linewidth=0.9 if line != "none" else 0, label=label)
+        if annotate:
+            for name, xi, yi in zip(sub.index, x, sub.dnll):
+                ax.annotate(name, (xi, yi), textcoords="offset points", xytext=(3, 3), fontsize=5.5, color=GREY)
+
+    names = list(d.index)
+    draw([n for n in names if d.family[n] == "uniform"], "uniform (same bits in every layer)", GREY, "o", annotate=True)
+    draw([n for n in names if n.startswith("opt@")], "static optimum (DP)", ORANGE, "s", line=(0, (3, 1.5)), hollow=True)
+    draw([n for n in names if n.startswith("joint-ladder@")], "ladder without a separate RoPE budget", BLUE_LIGHT, "v", line=(0, (1, 1)))
+    draw([n for n in names if n.startswith("ladder@")], "demotion ladder (ours)", BLUE, "o")
+    draw(["snapmla"], "SnapMLA format (FP8 content)", ORANGE, "*", line="none", size=5.5)
+    draw(["quantmla-rtn-C4R4", "quantmla-rtn-C2R4"], "QuantMLA quantiser (RTN)", ORANGE, "^", line="none")
+    ax.axhline(0.0, color=BLACK, linewidth=0.5)
+    ax.set_xscale("log")
+    ticks = [12.5, 25, 50, 100]
+    ax.set_xticks(ticks)
+    ax.set_xticklabels([f"{t:g}%" for t in ticks])
+    ax.minorticks_off()
+    top = max(d.dnll.max(), 1e-3)
+    ax.set_yscale("symlog", linthresh=1e-3, linscale=0.6)
+    ax.set_ylim(-1e-3, top * 1.6)
+    ax.set_xlabel("cache bytes per token, relative to bfloat16")
+    ax.set_ylabel("loss increase (nats per token)")
+    ax.grid(True, which="major")
+    ax.legend(loc="upper right", handlelength=2.0, labelspacing=0.25, borderaxespad=0.2)
+    panel(ax, "a", "Fixed configurations, WikiText-103 test")
+
+    ax = axes[1]
+    table = pd.DataFrame(json.loads(sens_file.read_text())["rows"])
+    floor = 1e-5
+    for path, colour, name in (("c", BLUE, "content latent"), ("r", BLACK, "RoPE key")):
+        for bits, line, marker in ((4, "-", "o"), (2, (0, (3, 1.5)), "^")):
+            sub = table[(table.path == path) & (table.bits == bits)].sort_values("layer")
+            ax.plot(sub.layer, sub.delta.clip(lower=floor), color=colour, linestyle=line, marker=marker,
+                    markersize=2.6, label=f"{name}, {bits} bits")
+    ax.set_yscale("log")
+    ax.set_xlabel("layer")
+    ax.set_ylabel("loss increase when only this\nlayer and path are lowered")
+    ax.grid(True, which="major")
+    ax.legend(loc="best", ncol=2, handlelength=2.0, labelspacing=0.25, columnspacing=1.0)
+    panel(ax, "b", "Sensitivity by layer and path")
+    save(fig, f"static_quality_{model}_g{group}")
+    return True
+
+
+# ----------------------------------------------------------------------
+# Figure: serving under a changing budget
+# ----------------------------------------------------------------------
+POLICY_STYLE = {  # policy -> label, colour, marker, filled
+    "bf16": ("exact (bfloat16)", BLACK, "o", True),
+    "static-C8R8": ("static C8R8", ORANGE, "s", True),
+    "static-C4R8": ("static C4R8", ORANGE, "D", True),
+    "static-C4R4": ("static C4R4", ORANGE, "^", True),
+    "static-C2R4": ("static C2R4", ORANGE, "v", True),
+    "static-opt@C4R4": ("static optimum at C4R4 bytes", ORANGE, "s", False),
+    "adaptive@C4R4": ("adaptive, floor C4R4 (ours)", BLUE, "o", True),
+    "adaptive@C2R4": ("adaptive, floor C2R4 (ours)", BLUE, "v", True),
 }
+
+
+def fig_serving(model: str, trace: str) -> bool:
+    """(a) memory against the budget over time, (b) tail latency versus loss increase,
+    (c) time to first token and pre-emptions."""
+    f = RESULTS / f"serving_{model}_{trace}.csv"
+    tl_file = RESULTS / f"serving_{model}_{trace}_timeline.csv"
+    if not (f.exists() and tl_file.exists()):
+        return False
+    d = _valid(pd.read_csv(f))
+    tl = pd.read_csv(tl_file)
+    fig, axes = plt.subplots(1, 3, figsize=(WIDE, 2.15), gridspec_kw={"wspace": 0.36, "width_ratios": [1.3, 1.0, 1.0]})
+
+    # (a) one seed: bytes in use and the budget
+    ax = axes[0]
+    seed = int(d.seed.min())
+    service = float(d.service_s.iloc[0])
+    one = tl[tl.seed == seed]
+    budget = one.sort_values("clock")
+    ax.step(budget.clock / service, budget.budget / 2**30, where="post", color=BLACK, linewidth=0.8,
+            linestyle=(0, (3, 1.5)), label="budget")
+    for policy in ("bf16", "static-C4R4", "adaptive@C4R4"):
+        sub = one[one.policy == policy].sort_values("clock")
+        if sub.empty:
+            continue
+        label, colour, _, _ = POLICY_STYLE[policy]
+        ax.plot(sub.clock / service, sub.bytes_used / 2**30, color=GREY if policy == "bf16" else colour,
+                linewidth=0.8, label=label)
+    ax.set_xlim(0, min(float(one.clock.max()) / service, 20))
+    ax.set_xlabel("time (service times of a full batch)")
+    ax.set_ylabel("cache memory (GiB)")
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, 1.0), ncol=2, handlelength=1.6, labelspacing=0.2,
+              columnspacing=1.0, borderaxespad=0.1)
+    ax.set_ylim(0, 1.45 * float(one.budget.max()) / 2**30)
+    panel(ax, "a", f"Memory and budget, seed {seed}")
+
+    # (b) tail latency against quality, mean and spread over seeds
+    stats = d.groupby("policy").agg(
+        dnll=("dnll_vs_bf16", "mean"), e2e=("e2e_p95", "mean"), e2e_sd=("e2e_p95", "std"),
+        ttft=("ttft_p95", "mean"), ttft_sd=("ttft_p95", "std"), preempt=("preemptions", "mean"),
+    ).fillna(0.0)
+    ax = axes[1]
+    for policy, (label, colour, marker, filled) in POLICY_STYLE.items():
+        if policy not in stats.index:
+            continue
+        row = stats.loc[policy]
+        ax.errorbar(row.dnll, row.e2e, yerr=row.e2e_sd, color=colour, marker=marker, markersize=4,
+                    markerfacecolor=colour if filled else "white", capsize=1.5, elinewidth=0.6,
+                    linestyle="none", label=label)
+    ax.set_xlabel("loss increase over the exact cache (nats per token)")
+    ax.set_ylabel("request latency, 95th percentile (s)")
+    ax.grid(True, which="major")
+    ax.set_ylim(bottom=0)
+    panel(ax, "b", "Tail latency versus quality")
+    handles, labels = ax.get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper center", ncol=4, bbox_to_anchor=(0.62, 1.12), handlelength=1.2,
+               columnspacing=1.2, labelspacing=0.25)
+
+    # (c) queueing: time to first token, with the number of pre-emptions
+    ax = axes[2]
+    shown = [p for p in POLICY_STYLE if p in stats.index]
+    for i, policy in enumerate(shown):
+        _, colour, _, filled = POLICY_STYLE[policy]
+        row = stats.loc[policy]
+        ax.bar(i, row.ttft, yerr=row.ttft_sd, width=0.65, color=colour if filled else "white",
+               edgecolor=colour, linewidth=0.8, error_kw={"elinewidth": 0.6, "capsize": 1.5})
+        ax.text(i, row.ttft + row.ttft_sd, f"{row.preempt:.0f}", ha="center", va="bottom", fontsize=5.5, color=GREY)
+    ax.set_xticks(range(len(shown)))
+    ax.set_xticklabels([POLICY_STYLE[p][0].split(" (")[0].replace("static optimum at C4R4 bytes", "static opt.")
+                        .replace("adaptive, floor ", "adapt. ").replace("static ", "") for p in shown],
+                       rotation=40, ha="right", rotation_mode="anchor")
+    ax.set_ylabel("time to first token,\n95th percentile (s)")
+    ax.set_ylim(0, 1.18 * float((stats.ttft + stats.ttft_sd).max()))
+    panel(ax, "c", "Queueing (numbers: pre-emptions)")
+    save(fig, f"serving_{model}_{trace}")
+    return True
+
+
+# ----------------------------------------------------------------------
+# Registry: one entry per figure whose input files exist
+# ----------------------------------------------------------------------
+def _tags(pattern: str) -> list[tuple[str, ...]]:
+    """Groups of ``pattern`` (a regular expression) for every matching file name in ``RESULTS``."""
+    found = []
+    if RESULTS.exists():
+        for f in sorted(RESULTS.iterdir()):
+            m = re.fullmatch(pattern, f.name)
+            if m:
+                found.append(m.groups())
+    return found
+
+
+def all_figures() -> dict:
+    figures = {}
+    for (gpu,) in _tags(r"kernel_latency_(.+)_g512\.csv"):
+        figures[f"kernel_latency_{gpu}"] = lambda gpu=gpu: fig_kernel_latency(gpu)
+    for (gpu,) in _tags(r"conversion_cost_(.+)\.csv"):
+        figures[f"conversion_cost_{gpu}"] = lambda gpu=gpu: fig_conversion_cost(gpu)
+    for model, group in _tags(r"static_quality_(.+)_g(\d+)\.csv"):
+        figures[f"static_quality_{model}_g{group}"] = lambda m=model, g=int(group): fig_static_quality(m, g)
+    for model, trace in _tags(r"serving_(.+)_(dips|walk|tight|constant)\.csv"):
+        figures[f"serving_{model}_{trace}"] = lambda m=model, t=trace: fig_serving(m, t)
+    return figures
 
 
 def main() -> None:
     setup_style()
     wanted = sys.argv[1:]
-    for name, fn in FIGURES_ALL.items():
+    figures = all_figures()
+    if not figures:
+        print(f"no result files in {RESULTS}")
+    for name, fn in figures.items():
         if wanted and not any(w in name for w in wanted):
             continue
         if not fn():
-            print(f"skipped {name}: input files not found in results/")
+            print(f"skipped {name}: input files incomplete")
 
 
 if __name__ == "__main__":

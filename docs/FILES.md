@@ -45,7 +45,7 @@ written for this project. Files copied from elsewhere are only in
 |---|---|
 | `cache/reference.py` | `ReferenceCache`: dense, slow, exact definition of cache semantics; oracle for the GPU cache and backend of the quality-only experiments. |
 | `cache/allocator.py` | `BuddyAllocator`: power-of-two blocks, byte accounting, budget, in-place `shrink`. |
-| `cache/arena.py` | `ArenaCache`: the paged mixed-precision GPU cache (page tables, work lists, append, read, in-place demotion, accounting). |
+| `cache/arena.py` | `ArenaCache`: the paged mixed-precision GPU cache (page tables, work lists, append, read, in-place demotion of one layer or of several layers in one kernel launch, accounting). |
 
 ### GPU kernels (`kernels/`, Triton)
 
@@ -70,7 +70,7 @@ written for this project. Files copied from elsewhere are only in
 |---|---|
 | `serve/workload.py` | Request streams (Poisson arrivals, prompts cut from documents) and budget traces. |
 | `serve/engine.py` | Continuous-batching engine with a measured virtual clock, admission, pre-emption, teacher forcing. |
-| `serve/metrics.py` | Percentiles and the summary of a run. |
+| `serve/metrics.py` | Percentiles and the summary of a run: inter-token, first-token, end-to-end and per-token latencies, share of stalled tokens, loss, pre-emptions. |
 
 ### Evaluation and data (`eval/`, `data/`, `bench/`, `utils/`)
 
@@ -98,7 +98,7 @@ written for this project. Files copied from elsewhere are only in
 | `static_quality.py` | `results/static_quality_*.csv`: perplexity of every fixed configuration on WikiText-103 test. |
 | `longbench_eval.py` | `results/longbench_*.csv` and predictions; continues an interrupted run. |
 | `serving.py` | `results/serving_*.csv`, timelines and per-token data: the dynamic experiment; saves after every run and continues an interrupted experiment. |
-| `make_figures.py` | All figures and tables of the report from the files above. |
+| `make_figures.py` | Every figure of the report from the files above; it draws a figure for each result file it finds (kernel latency and conversion cost per GPU, static quality per model, serving per model and budget trace). |
 
 ## `scripts/`
 

@@ -232,7 +232,13 @@ rungs in force).
   QuantMLA protects them as well, so the comparison is like for like. The
   ablations `-nowindow` and `-nosink` remove the two protections.
 * **Ageing.** Before a token is written, pages that left the window are stored
-  with the plan of the current level.
+  with the plan of the current level. A page ages in all layers at the same
+  moment, so the controller hands the cache all layers that share a target
+  precision in one call (`ArenaCache.demote_layers`: one kernel launch and one
+  bookkeeping pass). For DeepSeek-V2-Lite this replaced 54 conversion calls per
+  aged page by at most six and lowered the cost of an ageing event from 7.2 ms
+  to 0.5 ms on the development machine; a decode step of eight sequences
+  triggers one such event every eight steps on average.
 * **Pressure.** If an allocation does not fit under the high-water mark, rungs
   are applied - each lowers one item for all eligible pages of all sequences -
   until usage is under the low-water mark or the floor (the deepest level the
