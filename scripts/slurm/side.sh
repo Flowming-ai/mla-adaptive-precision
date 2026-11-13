@@ -60,6 +60,9 @@ pipeline() {
     after basis_small && stage small_calib   $PY experiments/calibrate.py --model $SMALL --content-group $G --windows 16 --length 2048
     after small_calib && stage small_static  $PY experiments/static_quality.py --model $SMALL --content-group $G --sensitivity $SS --windows 48
     after small_calib && stage small_check   $PY experiments/estimator_check.py --model $SMALL --content-group $G --sensitivity $SS
+    after small_calib && stage small_profile $PY experiments/static_quality.py --model $SMALL --content-group $G --sensitivity $SS \
+        --windows 48 --estimator profile --tag _profile --configs bf16 null-read ladder@C8R16 ladder@C8R8 ladder@f40 ladder@f33 \
+        ladder@C4R8 ladder@C4R4 ladder@f22 ladder@f19 ladder@C2R8 ladder@f16 ladder@C2R4
     after small_calib && stage small_serving $PY experiments/serving.py --model $SMALL --content-group $G --sensitivity $SS --trace dips \
         --prompt-lengths 1024 2048 3072 --output-length 128
     after basis_small && stage small_e2e $PY experiments/e2e_decode.py --model $SMALL --content-group $G \

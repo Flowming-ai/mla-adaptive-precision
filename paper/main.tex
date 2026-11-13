@@ -90,7 +90,8 @@ questions, which we state as hypotheses.
 store and to read, are as accurate as the per-group quantizers of prior work once
 the latents are rotated.
 \textbf{H2:} layers and the two cache paths differ enough in sensitivity that a
-calibrated allocation beats a uniform one at equal bytes.
+calibrated allocation beats a uniform one at equal bytes, and the differences
+can be measured.
 \textbf{H3:} under a fluctuating budget, on-demand demotion gives a lower tail
 latency than an exact cache that must pre-empt, at a smaller loss than a cache
 always stored at the precision the worst moment requires, after the cost of
@@ -101,8 +102,9 @@ memory traffic bounds the read.
 The contributions are: (i) a mixed-precision latent cache on \emph{nested} codes
 in a rotated basis, with a measurement of why the rotation is needed; (ii)
 in-place demotion with compaction and portable GPU kernels that read any mixture
-of precisions; (iii) a calibrated \emph{demotion ladder}, whose plans are
-reachable from one another by lowering precision only, and an online controller;
+of precisions; (iii) a \emph{demotion ladder}, whose plans are reachable from one another by
+lowering precision only, calibrated so that the numerical noise of a bfloat16
+model does not decide the order, and an online controller;
 (iv) an evaluation against static allocations, the formats of SnapMLA and
 QuantMLA and pre-emption, including the cases in which adaptivity or low
 precision does not help. Fig.~\ref{fig:overview} summarizes the system.
@@ -317,11 +319,33 @@ one scale per token; ``rotated'' is a randomized Hadamard rotation.}
 
 \subsection{Fixed plans and the demotion ladder (H2)}
 \label{sec:fixed}
-\pend{Loss increase on WikiText-103 test versus bytes per token for uniform
-plans, the static optimum, the ladder and the baseline formats; per-layer
-sensitivity; LongBench-E by length bucket. Pending: runs on DeepSeek-V2-Lite.
-On the small model: uniform 2-bit content with 4-bit RoPE (6.2$\times$) loses
-0.021 nats, the ladder at the same size 0.0033, QuantMLA-RTN C2R4 0.036.}
+\emph{Resolution.} A null read of all layers changes the loss of 98\% of the
+187{,}000 test tokens, by 0.03~nats on average and by up to 1.1, as much as
+running the reference implementation in bfloat16 instead of float32 does; the
+mean moves by $-0.0003\pm0.0001$ (Table~\ref{tab:static}). Differences of that
+size are not resolved, and every row shares the realization of the exact run it
+is compared with.
+
+\emph{Uniform plans and baselines.} Eight bits on both paths are lossless at
+half the size. Four bits cost 0.0017~nats at 3.95$\times$ and 2-bit content
+with 4-bit RoPE keys 0.011 at 7.0$\times$; at larger sizes the quantizer of
+QuantMLA loses 0.0067 and 0.025, and with the QuaRot rotations 0.0027 and 0.049.
+RoPE keys at 2~bits cost 0.22. Without the protected window the 4-bit plan loses
+0.0048 and the 2/4 plan 0.027; without the sink page 0.0025 and 0.017.
+
+\emph{Sensitivities.} Of the 162 entries of the table, 115 are smaller than two
+of their standard errors. Lowering all layers at once costs
+$-0.0003$, $+0.0001$ and $+0.0075$~nats for the content latent at 8, 4 and
+2~bits and $0.0000$, $+0.0010$ and $+0.103$ for the RoPE key: per byte saved,
+the last step of the RoPE key is about a hundred times as expensive as that of
+the content latent, and a ladder that lowers both paths of a layer together
+loses 0.145~nats at the size of the 2/8 plan, where the calibrated one loses
+\pend{0.005}. Between layers, differences are established (Cochran's test) only
+at 2~bits. \pend{Ladder rows on the test split (Table~\ref{tab:ladders}); on
+held-out training text the pooled ladder equals the one without sensitivities
+down to 28\% of the exact cache and lowers its loss by 28--49\% between 25\% and
+16\%, while a ladder built from the entries one by one is worse than no table
+at 7 of 11 budgets. Small model. LongBench-E.}
 
 \subsection{Read latency and cost of demotion (H4)}
 Fig.~\ref{fig:latency} shows the latency of one cache read of one layer relative
@@ -366,8 +390,12 @@ the dip and random-walk budget traces, three seeds. Pending.}
 matter of error size (Sec.~\ref{sec:format}): what matters is whether a few
 tokens receive large score errors, and whether attention then moves towards or
 away from quantized tokens. \emph{Additivity.} The allocation assumes that the
-loss increases of single demotions add up. \pend{Predicted versus measured loss
-of ladder plans and where the prediction fails.} \emph{Where low precision does
+loss increases of single demotions add up. For the ten plans the allocators
+chose between 1.3$\times$ and 7.0$\times$, the pooled estimates predict the loss
+on held-out text within 0.0002~nats on average (0.0006 at most). The assumption
+fails where both paths are at 2~bits in all layers (0.136 measured, 0.111
+predicted) and for the RoPE key alone, whose joint loss is 1.4 times the sum of
+its layers. \emph{Where low precision does
 not pay.} On the H200 a quantized page is never read faster than an exact one, so
 a policy that keeps pages exact while memory allows also has the shorter decode
 step. \pend{Cases in which the adaptive policy loses to a static plan.}

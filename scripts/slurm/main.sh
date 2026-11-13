@@ -51,6 +51,11 @@ pipeline() {
     # test for differences between layers, entry by entry, not at all): the
     # resulting ladders on held-out windows of the training split.
     after calib_g$N && stage estimator_check $PY experiments/estimator_check.py --model $MODEL --content-group $G --sensitivity $SENS
+    # The same ladder budgets on the test split for the variant of the estimator
+    # that takes one layer profile per path from the 2-bit entries.
+    LADDERS="ladder@C8R16 ladder@C8R8 ladder@f40 ladder@f33 ladder@C4R8 ladder@C4R4 ladder@f22 ladder@f19 ladder@C2R8 ladder@f16 ladder@C2R4"
+    after calib_g$N && stage static_profile $PY experiments/static_quality.py --model $MODEL --content-group $G --sensitivity $SENS \
+        --windows 48 --estimator profile --tag _profile --configs bf16 null-read $LADDERS
 
     # Full decode step and the share spent reading the cache, with profiler traces.
     after basis && stage e2e_decode     $PY experiments/e2e_decode.py --model $MODEL --content-group $G \

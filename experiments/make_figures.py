@@ -335,42 +335,44 @@ def fig_static_quality(model: str, group: int) -> bool:
                     elinewidth=0.6, linewidth=0.9 if line != "none" else 0, label=label, zorder=zorder)
         return sub
 
-    names = list(d.index)
+    # The plan with 2 bits on both paths is left out: it loses twenty times as
+    # much as anything else here (the text gives the number).
+    names = [n for n in d.index if not n.endswith("C2R2")]
     # Three ladders evaluated at the same budgets: without sensitivities (it passes
     # through the uniform plans), from the table entry by entry, and from the
-    # pooled estimates.  The uniform plans are marked and named on top.
-    draw([n for n in names if n.startswith("flat-ladder@")], "ladder without sensitivities", GREY, "o", size=2.2)
+    # pooled estimates.  The uniform plans are marked and named.
+    draw([n for n in names if n.startswith("flat-ladder@")], "ladder, no sensitivities", GREY, "o", size=2.2)
     draw([n for n in names if n.startswith("nopool-ladder@")], "ladder, entries one by one", ORANGE, "s",
          line=(0, (3, 1.5)), hollow=True, size=2.6)
-    draw([n for n in names if n.startswith("ladder@")], "ladder, pooled estimates (ours)", BLUE, "o", zorder=3,
+    draw([n for n in names if n.startswith("ladder@")], "ladder, pooled (ours)", BLUE, "o", zorder=3,
          size=2.6)
     uniform = draw([n for n in names if d.family[n] == "uniform"], "uniform plans", GREY, "D", line="none",
-                   size=3.6, zorder=4)
+                   size=3.4, zorder=4)
     draw(["snapmla"], "SnapMLA format", BLACK, "*", line="none", size=5.5)
     draw(["quantmla-rtn-C4R4", "quantmla-rtn-C2R4"], "QuantMLA-RTN", BLACK, "^", line="none")
-    draw(["quarot-C4R4", "quarot-C2R4"], "QuaRot (QuantMLA's)", BLACK, "v", line="none", hollow=True)
-    # Name the uniform plans with equal or halved RoPE bits; the label goes above
-    # the point (the ladder runs below them).
+    draw(["quarot-C4R4", "quarot-C2R4"], "QuaRot of QuantMLA", BLACK, "v", line="none", hollow=True)
+    # Name the uniform plans by their bit widths (content / RoPE key), below and
+    # to the left of the marker, where no curve runs.
     for name, row in uniform.iterrows():
-        if name in ("C8R8", "C4R4", "C2R4", "C2R2"):
-            ax.annotate(name, (100 * row.bytes_per_token / full, row.dnll), textcoords="offset points",
-                        xytext=(0, 4), ha="center", fontsize=5.3, color=GREY)
+        c_bits, r_bits = name[1:].split("R")
+        ax.annotate(f"{c_bits}/{r_bits}", (100 * row.bytes_per_token / full, row.dnll), textcoords="offset points",
+                    xytext=(-3, -7), ha="right", fontsize=5.3, color=GREY)
     ax.axhline(0.0, color=BLACK, linewidth=0.5)
     ax.set_xscale("log")
-    ticks = [12.5, 25, 50, 100]
+    ticks = [15, 20, 30, 40, 60]
     ax.set_xticks(ticks)
     ax.set_xticklabels([f"{t:g}%" for t in ticks])
-    ax.set_xlim(11.5, 108)
+    ax.set_xlim(12.6, 64)
     ax.minorticks_off()
-    shown = d.dnll[[n for n in names if d.family[n] in ("uniform", "layerwise", "baseline")
-                    and not n.endswith(("-noprotect", "-ourbasis"))]]
+    shown = d.dnll[[n for n in names if d.family[n] in ("uniform", "layerwise", "baseline", "ablation")
+                    and not n.endswith(("-noprotect", "-ourbasis", "-nowindow", "-nosink"))
+                    and not n.startswith("joint-ladder@")]]
     ax.set_yscale("symlog", linthresh=1e-3, linscale=0.6)
-    ax.set_ylim(-1e-3, max(shown.max(), 1e-3) * 12)  # head room for the legend
+    ax.set_ylim(-1e-3, max(shown.max(), 1e-3) * 3)
     ax.set_xlabel("cache bytes per token, relative to bfloat16")
     ax.set_ylabel("loss increase (nats per token)")
     ax.grid(True, which="major")
-    ax.legend(loc="upper right", ncol=2, handlelength=1.6, labelspacing=0.25, columnspacing=1.0,
-              borderaxespad=0.2)
+    ax.legend(loc="upper right", ncol=1, handlelength=1.6, labelspacing=0.2, borderaxespad=0.1, fontsize=6.0)
     panel(ax, "a", "Fixed plans, WikiText-103 test")
 
     ax = axes[1]
