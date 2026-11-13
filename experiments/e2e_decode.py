@@ -8,11 +8,22 @@ not depend on the values - and every full page outside the protected window is
 stored with the given uniform precision.
 
 Output: ``results/e2e_decode_<model>_<gpu>.csv``.
+
+With ``--trace-batch B --trace-context N`` the script also records a profiler
+trace of three decode steps for every precision pair at that operating point:
+
+* ``results/traces/decode_<model>_<gpu>_B<B>_N<N>_C<c>R<r>.json.gz``  Chrome trace
+  (open with ``chrome://tracing`` or https://ui.perfetto.dev) with every CPU
+  operator and every GPU kernel, including the Triton kernels of the cache;
+* ``..._ops.csv``  the same steps aggregated per operation (calls, CPU and GPU time).
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
+import gzip
+import shutil
 import statistics
 import time
 
@@ -62,12 +73,45 @@ def measure(model, geometry, batch, context, c_bits, r_bits, args) -> dict:
         if i >= args.warmup:
             times.append(time.perf_counter() - t0)
             reads.append(cache.read_seconds)
+    if args.trace_batch == batch and args.trace_context == context:
+        stem = (RESULTS / "traces" / f"decode_{model_tag(args.model)}_{gpu_tag()}"
+                f"_B{batch}_N{context}_C{c_bits}R{r_bits}")
+        record_trace(lambda i: model.step(tokens, torch.full((batch, 1), context + i, device="cuda"), cache,
+                                          max_pos=context + i, last_only=True),
+                     first_step=args.warmup + args.steps, stem=stem)
     del cache
     torch.cuda.empty_cache()
     step, read = statistics.median(times), statistics.median(reads)
+    ordered = sorted(times)
     return {"batch": batch, "context": context, "c_bits": c_bits, "r_bits": r_bits,
-            "step_ms": 1e3 * step, "cache_read_ms": 1e3 * read, "read_share": read / step,
+            "step_ms": 1e3 * step, "step_p95_ms": 1e3 * ordered[int(0.95 * (len(ordered) - 1))],
+            "step_min_ms": 1e3 * ordered[0],
+            "cache_read_ms": 1e3 * read, "read_share": read / step,
             "cache_gib": used / 2**30, "content_group": geometry.content_group}
+
+
+def record_trace(step, first_step: int, stem, steps: int = 3) -> None:
+    """Profile ``steps`` calls of ``step(i)`` and write the trace and its per-operation summary."""
+    from torch.profiler import ProfilerActivity, profile
+
+    stem.parent.mkdir(parents=True, exist_ok=True)
+    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+        for i in range(first_step, first_step + steps):
+            step(i)
+        torch.cuda.synchronize()
+    raw = stem.with_suffix(".json")
+    prof.export_chrome_trace(str(raw))
+    with raw.open("rb") as src, gzip.open(f"{raw}.gz", "wb") as dst:
+        shutil.copyfileobj(src, dst)
+    raw.unlink()
+    with open(f"{stem}_ops.csv", "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["operation", "calls", "cpu_ms_per_step", "gpu_ms_per_step"])
+        events = prof.key_averages()
+        gpu = lambda e: getattr(e, "self_device_time_total", getattr(e, "self_cuda_time_total", 0))  # noqa: E731
+        for e in sorted(events, key=lambda e: -(gpu(e) + e.self_cpu_time_total)):
+            writer.writerow([e.key, e.count, f"{e.self_cpu_time_total / 1e3 / steps:.4f}",
+                             f"{gpu(e) / 1e3 / steps:.4f}"])
 
 
 def main() -> None:
@@ -79,9 +123,11 @@ def main() -> None:
     ap.add_argument("--recent-pages", type=int, default=2)
     ap.add_argument("--page-size", type=int, default=64)
     ap.add_argument("--split-pages", type=int, default=8)
-    ap.add_argument("--steps", type=int, default=30)
+    ap.add_argument("--steps", type=int, default=60)
     ap.add_argument("--warmup", type=int, default=8)
     ap.add_argument("--max-cache-gib", type=float, default=None)
+    ap.add_argument("--trace-batch", type=int, default=None, help="batch size at which traces are recorded")
+    ap.add_argument("--trace-context", type=int, default=None, help="context length at which traces are recorded")
     args = ap.parse_args()
 
     model, _ = load_model(args.model)
@@ -100,7 +146,8 @@ def main() -> None:
             for c_bits, r_bits in PAIRS:
                 row = measure(model, geometry, batch, context, c_bits, r_bits, args)
                 rows.append(row)
-                print(f"B={batch:2d} N={context:6d} C{c_bits:<2d}R{r_bits:<2d}: step {row['step_ms']:7.2f} ms, "
+                print(f"B={batch:2d} N={context:6d} C{c_bits:<2d}R{r_bits:<2d}: step {row['step_ms']:7.2f} ms "
+                      f"(p95 {row['step_p95_ms']:7.2f}), "
                       f"cache read {row['cache_read_ms']:7.2f} ms ({100 * row['read_share']:4.1f} %)", flush=True)
     write_rows(RESULTS / f"e2e_decode_{model_tag(args.model)}_{gpu_tag()}.csv", rows, vars(args))
 

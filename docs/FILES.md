@@ -93,7 +93,7 @@ written for this project. Files copied from elsewhere are only in
 | `reference_check.py` | `results/reference_check_<model>.csv`: logits and losses of the released checkpoint in our implementation versus the reference implementation, on real text. |
 | `kernel_latency.py` | `results/kernel_latency_<gpu>_g<G>.csv`: read latency versus context, batch and precision. |
 | `conversion_cost.py` | `results/conversion_cost_<gpu>.csv`: cost of every demotion, kernel and host part. |
-| `e2e_decode.py` | `results/e2e_decode_<model>_<gpu>.csv`: full decode-step latency and the share of the cache read. |
+| `e2e_decode.py` | `results/e2e_decode_<model>_<gpu>.csv`: full decode-step latency (median, 95th percentile) and the share of the cache read; optionally profiler traces of three decode steps in `results/traces/` (Chrome trace and per-operation summary). |
 | `calibrate.py` | `results/sensitivity_*.json`, `ladder_*.csv`, `additivity_*.csv`. |
 | `static_quality.py` | `results/static_quality_*.csv`: perplexity of every fixed configuration on WikiText-103 test. |
 | `longbench_eval.py` | `results/longbench_*.csv` and predictions; continues an interrupted run. |

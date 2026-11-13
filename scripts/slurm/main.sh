@@ -38,6 +38,11 @@ need $S512 && stage serving_walk  $SERVE $SAME --trace walk --requests 200 --see
 need $S512 && stage serving_const $SERVE $SAME --trace constant --seeds 0 \
     --policies bf16 static-C4R4 adaptive@C4R4 adaptive@C2R4
 
+# Ablation of the confidence bound: allocators that take the measured
+# sensitivities at face value (z = 0) instead of the upper bound (z = 2).
+need $S512 && stage static_z0     $PY experiments/static_quality.py --model $MODEL --content-group 0 --sensitivity $S512 \
+    --windows 48 --z 0 --tag _z0 --configs bf16 opt@C8R8 ladder@C8R8 opt@C4R8 ladder@C4R8 opt@C4R4 ladder@C4R4 opt@C2R4 ladder@C2R4
+
 # Extensions.  More seeds for the dips experiment: the same command with a
 # longer seed list continues the stage above (same measured time scale).
 need $S512 && stage serving_dips_more $SERVE --trace dips --requests 200 --seeds 0 1 2 3 4 5
