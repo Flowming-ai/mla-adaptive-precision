@@ -59,13 +59,14 @@ class CacheGeometry:
     d_r: int
     content_group: int = 64
     rope_group: int = 64
+    tread: bool = False  # rounding rule of the nested codes (mid-tread instead of mid-rise)
 
     def codec(self, path: str, bits: int) -> Codec:
         """The storage codec of ``path`` at ``bits`` (nested integers below 16 bits)."""
         if bits == 16:
             return BF16
         group = self.content_group if path == "c" else self.rope_group
-        return NestedInt(f"i{bits}", bits, group=group)
+        return NestedInt(f"i{bits}", bits, group=group, tread=self.tread)
 
     def token_bytes(self, path: str, bits: int) -> int:
         """Bytes one token occupies on ``path`` at ``bits``, scales included."""

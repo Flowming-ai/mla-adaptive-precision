@@ -13,19 +13,36 @@ Codecs implemented here
     The unquantised baseline.  Accounting assumes 16-bit storage (bfloat16).
 
 ``NestedInt(bits)``  (ours)
-    Uniform *mid-rise* quantiser with one scale per group of 64 coordinates of a
-    token.  With range ``s`` (the group's absolute maximum) and ``b`` bits::
+    Uniform quantiser with one scale ``s`` (the absolute maximum) per group of
+    coordinates of a token, in one of two rounding rules.
+
+    *Mid-rise* (``tread=False``): ``2^b`` levels, none of them zero::
 
         u    = clamp(floor((x / s + 1) * 2^(b-1)), 0, 2^b - 1)      (code)
         x^   = ((2u + 1) / 2^b - 1) * s                             (reconstruction)
 
-    The property that motivates this choice is that the codes are **nested**:
-    ``u_(b-k) = u_b >> k`` for every ``k``.  Lowering the precision of a token
-    that is already in the cache is a bit shift of its stored code, it needs
-    neither the original values nor a new scale, and the result is *identical*
-    to quantising the original values directly at the lower precision.  A
-    token's stored value therefore depends only on its current bit width, not
-    on the history of budget changes it went through.
+    *Mid-tread* (``tread=True``): ``2^b - 1`` levels, symmetric around a zero
+    level (255, 15 or 3 levels).  With the 8-bit step ``s / 127``::
+
+        u_8  = clamp(round(x * 127 / s), -127, 127) + 127           (8-bit code)
+        u_4  = u_8 // 17,    u_2 = u_4 // 5 = u_8 // 85             (coarser codes)
+        x^   = (u_b - M_b) * w_b * s / 127,   M = 127, 7, 1,  w = 1, 17, 85
+
+    The property both rules are built for is that the codes are **nested**:
+    a coarser code is a function of the finer one - a bit shift for mid-rise,
+    an integer division for mid-tread (which works because 255 = 17 * 15 and
+    15 = 5 * 3: every cell of the coarser quantiser is the union of an odd
+    number of cells of the finer one, centred on the same level).  Lowering the
+    precision of a token that is already in the cache needs neither the
+    original values nor a new scale, and the result is *identical* to
+    quantising the original values directly at the lower precision.  A token's
+    stored value therefore depends only on its current bit width, not on the
+    history of budget changes it went through.
+
+    Which rule is better depends on the data.  Mid-rise has one more level
+    and suits a vector whose coordinates fill the range.  Mid-tread maps a
+    coordinate that is small against the range to zero instead of to half a
+    step, which is what a vector dominated by a few large coordinates needs.
 
 ``AffineInt(bits)``  (baseline, QuantMLA Appendix C.4)
     Per-token asymmetric affine round-to-nearest quantiser with group size 64,
@@ -49,12 +66,27 @@ simulated values equal what a kernel reading the stored fields reconstructs.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import NamedTuple
 
 import torch
 
 GROUP = 64  # coordinates per quantisation group (one scale each)
+#: Rounding rule of the nested codes when a cache or geometry is created without
+#: saying which: "rise" or "tread".  ``MLAKV_CODES`` in the environment
+#: overrides it for a whole process (used for the ablation runs); the rule in
+#: force is written into the metadata of every result file.
+DEFAULT_CODES = "rise"
+
+
+def default_tread() -> bool:
+    """Whether nested codes are mid-tread unless stated otherwise (see ``DEFAULT_CODES``)."""
+    value = os.environ.get("MLAKV_CODES") or DEFAULT_CODES
+    if value not in ("rise", "tread"):
+        raise ValueError(f"MLAKV_CODES must be 'rise' or 'tread', not {value!r}")
+    return value == "tread"
+
 _FP16_MAX = 65504.0
 _TINY = 1e-6  # lower bound for scales, avoids division by zero for all-zero groups
 
@@ -141,7 +173,7 @@ class Exact(Codec):
 
 
 # ----------------------------------------------------------------------
-# Nested mid-rise integer codes (ours)
+# Nested integer codes (ours)
 # ----------------------------------------------------------------------
 def nested_scale(x: torch.Tensor, group: int) -> torch.Tensor:
     """Per-group range ``s``: the group's absolute maximum, as stored (float16).
@@ -154,9 +186,30 @@ def nested_scale(x: torch.Tensor, group: int) -> torch.Tensor:
     return _round_to(s.clamp(min=_TINY, max=_FP16_MAX), torch.float16)
 
 
-def nested_encode(x: torch.Tensor, scale: torch.Tensor, bits: int, group: int) -> torch.Tensor:
-    """Mid-rise codes ``u in [0, 2^bits)`` for ``x [..., D]`` given per-group scales."""
-    t = _grouped(_work(x), group) / scale.unsqueeze(-1) + 1.0  # in [0, 2] up to clipping
+# Mid-tread codes: unsigned code u = q + M with q in [-M, M].
+TREAD_MAX = {8: 127, 4: 7, 2: 1}  # M_b
+TREAD_WEIGHT = {8: 1, 4: 17, 2: 85}  # one step of a b-bit code in 8-bit steps; also u_b = u_8 // weight
+
+
+def tread_step_factor(bits: int) -> float:
+    """``step_b / s``: the factor a kernel multiplies the stored scale with (as float32)."""
+    return TREAD_WEIGHT[bits] / 127.0
+
+
+def nested_encode(
+    x: torch.Tensor, scale: torch.Tensor, bits: int, group: int, tread: bool = False
+) -> torch.Tensor:
+    """Codes ``u in [0, 2^bits)`` for ``x [..., D]`` given per-group scales."""
+    xg = _grouped(_work(x), group)
+    if tread:
+        # One float32 product gives the 8-bit step; the 8-bit code is the nearest
+        # integer (half up), coarser codes are quotients of it.  All bit widths go
+        # through the same 8-bit code, which is what makes them nested bit for bit.
+        sigma = scale.unsqueeze(-1).to(xg.dtype) * tread_step_factor(8)
+        u8 = torch.floor(xg / sigma + 0.5).clamp_(-127, 127) + 127
+        u = torch.div(u8, TREAD_WEIGHT[bits], rounding_mode="floor")
+        return u.to(torch.uint8).reshape(x.shape)
+    t = xg / scale.unsqueeze(-1) + 1.0  # in [0, 2] up to clipping
     # Multiplying by a power of two is exact in binary floating point, so the
     # codes of different bit widths are computed from the *same* rounded ``t``;
     # this is what makes ``nested_encode(x, 8) >> 4 == nested_encode(x, 4)``
@@ -165,36 +218,47 @@ def nested_encode(x: torch.Tensor, scale: torch.Tensor, bits: int, group: int) -
     return u.to(torch.uint8).reshape(x.shape)
 
 
-def nested_decode(codes: torch.Tensor, scale: torch.Tensor, bits: int, group: int) -> torch.Tensor:
-    """Reconstruction ``((2u + 1) / 2^bits - 1) * s`` (bin centres of the mid-rise grid).
+def nested_decode(
+    codes: torch.Tensor, scale: torch.Tensor, bits: int, group: int, tread: bool = False
+) -> torch.Tensor:
+    """Reconstruction of nested codes (see the module docstring for the two rules).
 
     The value is computed the way the GPU kernels compute their operands, so
-    that simulation and kernels read *the same numbers*: the odd integer
-    ``2u + 1 - 2^bits`` (exact in float16) is multiplied by the float16 number
-    ``s / 2^bits`` and the product is rounded to float16.  Compared with exact
-    arithmetic this adds a relative error of at most ``2^-12``, far below the
-    quantisation step of even the 8-bit codes.
+    that simulation and kernels read *the same numbers*.  Mid-rise: the odd
+    integer ``2u + 1 - 2^bits`` (exact in float16) is multiplied by the float16
+    number ``s / 2^bits`` and the product is rounded to float16.  Mid-tread:
+    the integer ``u - M`` is multiplied by the float32 step ``s * (w / 127)``
+    and the product is rounded to float16.  Compared with exact arithmetic
+    this adds a relative error of at most ``2^-11``, far below the quantisation
+    step of even the 8-bit codes.
     """
-    integer = 2.0 * _grouped(codes, group).to(scale.dtype) + 1.0 - float(1 << bits)
-    step = _round_to(scale / float(1 << bits), torch.float16)
+    if tread:
+        integer = _grouped(codes, group).to(scale.dtype) - float(TREAD_MAX[bits])
+        step = scale * tread_step_factor(bits)  # float32 (float64 in the tests), not rounded to float16
+    else:
+        integer = 2.0 * _grouped(codes, group).to(scale.dtype) + 1.0 - float(1 << bits)
+        step = _round_to(scale / float(1 << bits), torch.float16)
     x = _round_to(integer * step.unsqueeze(-1), torch.float16)
     return x.reshape(codes.shape)
 
 
-def nested_truncate(codes: torch.Tensor, from_bits: int, to_bits: int) -> torch.Tensor:
-    """Lower the precision of stored codes: drop the ``from_bits - to_bits`` low bits."""
+def nested_truncate(codes: torch.Tensor, from_bits: int, to_bits: int, tread: bool = False) -> torch.Tensor:
+    """Lower the precision of stored codes (bit shift, or integer division for mid-tread)."""
     if to_bits > from_bits:
         raise ValueError("precision can only be lowered; the dropped bits are gone")
+    if tread:
+        return torch.div(codes, TREAD_WEIGHT[to_bits] // TREAD_WEIGHT[from_bits], rounding_mode="floor")
     return codes >> (from_bits - to_bits)
 
 
 @dataclass(frozen=True)
 class NestedInt(Codec):
-    """Nested mid-rise quantiser with ``bits`` in {8, 4, 2}; see the module docstring."""
+    """Nested quantiser with ``bits`` in {8, 4, 2}; see the module docstring."""
 
     name: str = "i8"
     bits: int = 8
     group: int = GROUP
+    tread: bool = False
 
     def _group(self, dim: int) -> int:
         return min(self.group, dim)
@@ -202,15 +266,16 @@ class NestedInt(Codec):
     def encode(self, x: torch.Tensor) -> Stored:
         g = self._group(x.shape[-1])
         scale = nested_scale(x, g)
-        return Stored(codes=nested_encode(x, scale, self.bits, g), scale=scale)
+        return Stored(codes=nested_encode(x, scale, self.bits, g, self.tread), scale=scale)
 
     def decode(self, stored: Stored) -> torch.Tensor:
         g = self._group(stored.codes.shape[-1])
-        return nested_decode(stored.codes, stored.scale, self.bits, g)
+        return nested_decode(stored.codes, stored.scale, self.bits, g, self.tread)
 
     def truncate(self, stored: Stored, to_bits: int) -> Stored:
         """Demote already stored tokens to ``to_bits`` (the scales are reused as they are)."""
-        return Stored(codes=nested_truncate(stored.codes, self.bits, to_bits), scale=stored.scale)
+        codes = nested_truncate(stored.codes, self.bits, to_bits, self.tread)
+        return Stored(codes=codes, scale=stored.scale)
 
     def metadata_bytes(self, dim: int) -> int:
         return (dim // self._group(dim)) * 2  # one float16 scale per group
@@ -345,9 +410,10 @@ class InBasis(Codec):
 
 
 BF16 = Exact()
-I8 = NestedInt("i8", 8)
-I4 = NestedInt("i4", 4)
-I2 = NestedInt("i2", 2)
+# The nested codecs with 64 coordinates per scale, in the rounding rule that is in force.
+I8 = NestedInt("i8", 8, tread=default_tread())
+I4 = NestedInt("i4", 4, tread=default_tread())
+I2 = NestedInt("i2", 2, tread=default_tread())
 FP8 = FP8E4M3()
 
 #: The precision ladder of the adaptive cache, from most to fewest bits.

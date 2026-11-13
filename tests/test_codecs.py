@@ -33,52 +33,91 @@ def _latents(seed=0, tokens=257, dim=512, dtype=torch.float32, heavy_tail=False)
     return x.to(dtype)
 
 
+RULES = pytest.mark.parametrize("tread", [False, True], ids=["rise", "tread"])
+
+
+def _nested(bits, tread, group=64):
+    return NestedInt(f"i{bits}", bits, group, tread)
+
+
+@RULES
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.bfloat16])
 @pytest.mark.parametrize("bits", [8, 4, 2])
-def test_nested_reconstruction_error_bound(bits, dtype):
-    """|x - x^| <= half a step for every element (plus the float16 rounding of the scale)."""
+def test_nested_reconstruction_error_bound(bits, dtype, tread):
+    """|x - x^| <= half a cell for every element (plus float16 rounding)."""
     x = _latents(dtype=dtype, heavy_tail=True)
-    codec = NestedInt(f"i{bits}", bits)
+    codec = _nested(bits, tread)
     stored = codec.encode(x)
     xh = codec.decode(stored)
-    step = 2.0 * stored.scale / (1 << bits)  # width of one bin, per group
-    err = (x.to(xh.dtype) - xh).abs().reshape(x.shape[0], -1, 64).amax(-1)
-    # The stored scale is the group maximum rounded to float16 (relative error
-    # 2^-11); when it is rounded down the largest element is clipped by at most that much.
-    assert (err <= step / 2 + stored.scale * 2.0**-10).all()
-    assert stored.codes.dtype == torch.uint8 and int(stored.codes.max()) <= (1 << bits) - 1
+    scale = stored.scale.unsqueeze(-1)
+    err = (x.to(xh.dtype) - xh).abs().reshape(x.shape[0], -1, 64)
+    if tread:
+        # Cells are 1, 17 or 85 eight-bit steps wide and centred on their level.
+        # The outermost cell of the 3-level code reaches from 42.5 to 127 steps
+        # and is represented by 85, so its error can be 42.5 steps as well.
+        half_cell = scale / 127 * {8: 0.5, 4: 8.5, 2: 42.5}[bits]
+        levels = 2 * {8: 127, 4: 7, 2: 1}[bits] + 1
+    else:
+        half_cell = scale / (1 << bits)
+        levels = 1 << bits
+    # Float16 rounding: of the stored scale (the largest element may be clipped
+    # by 2^-11 of it) and of the reconstructed value.
+    assert (err <= half_cell + scale * 2.0**-10).all()
+    assert stored.codes.dtype == torch.uint8 and int(stored.codes.max()) <= levels - 1
 
 
+@RULES
 @pytest.mark.parametrize("seed", range(5))
-def test_truncating_codes_equals_direct_quantisation(seed):
-    """The nesting property: ``encode_b(x) >> k == encode_(b-k)(x)``, bit for bit."""
+def test_truncating_codes_equals_direct_quantisation(seed, tread):
+    """The nesting property: the code of fewer bits is a function of the code of more bits
+    (a shift for mid-rise, an integer division for mid-tread), bit for bit."""
     x = _latents(seed=seed, heavy_tail=bool(seed % 2))
     scale = nested_scale(x, 64)
-    u8 = nested_encode(x, scale, 8, 64)
+    u8 = nested_encode(x, scale, 8, 64, tread)
     for bits in (4, 2):
-        direct = nested_encode(x, scale, bits, 64)
-        assert torch.equal(nested_truncate(u8, 8, bits), direct)
+        direct = nested_encode(x, scale, bits, 64, tread)
+        assert torch.equal(nested_truncate(u8, 8, bits, tread), direct)
     # ... and therefore the reconstruction after 8 -> 4 -> 2 equals direct 2-bit.
-    via = nested_truncate(nested_truncate(u8, 8, 4), 4, 2)
-    assert torch.equal(nested_decode(via, scale, 2, 64), I2.decode(I2.encode(x)))
+    via = nested_truncate(nested_truncate(u8, 8, 4, tread), 4, 2, tread)
+    two = _nested(2, tread)
+    assert torch.equal(nested_decode(via, scale, 2, 64, tread), two.decode(two.encode(x)))
 
 
-def test_nested_codec_objects_share_scales():
-    """I8, I4 and I2 compute the same scales, so demotion can reuse the stored ones."""
+@RULES
+def test_nested_codec_objects_share_scales(tread):
+    """The 8-, 4- and 2-bit codecs compute the same scales, so demotion can reuse the stored ones."""
     x = _latents(seed=3)
-    s8, s4, s2 = I8.encode(x), I4.encode(x), I2.encode(x)
+    i8, i4, i2 = (_nested(b, tread) for b in (8, 4, 2))
+    s8, s4, s2 = i8.encode(x), i4.encode(x), i2.encode(x)
     assert torch.equal(s8.scale, s4.scale) and torch.equal(s8.scale, s2.scale)
-    assert torch.equal(I8.truncate(s8, 4).codes, s4.codes)
-    assert torch.equal(I8.truncate(s8, 2).codes, s2.codes)
+    assert torch.equal(i8.truncate(s8, 4).codes, s4.codes)
+    assert torch.equal(i8.truncate(s8, 2).codes, s2.codes)
     with pytest.raises(ValueError):
-        nested_truncate(s4.codes, 4, 8)  # precision cannot be raised again
+        nested_truncate(s4.codes, 4, 8, tread)  # precision cannot be raised again
+
+
+def test_mid_tread_has_a_zero_level_and_is_symmetric():
+    """Small coordinates become exactly zero and ``encode(-x) == -encode(x)`` away from ties."""
+    g = torch.Generator().manual_seed(0)
+    x = torch.randn(64, 64, generator=g)
+    x[:, 0] = 40.0  # one large coordinate sets the range of every token
+    for bits in (4, 2):
+        codec = _nested(bits, True)
+        xh = codec.qdq(x)
+        small = x.abs() < 40.0 / 127 * {4: 8.4, 2: 42.4}[bits]
+        assert small.float().mean() > 0.9 and (xh[small] == 0).all()
+        assert torch.equal(codec.qdq(-x), -xh)
+        # the mid-rise code of the same width has no zero: every small coordinate becomes half a step
+        assert (_nested(bits, False).qdq(x)[small] != 0).all()
 
 
 def test_error_grows_as_bits_shrink():
     x = _latents(seed=4)
-    mse = [((c.qdq(x) - x) ** 2).mean().item() for c in (I8, I4, I2)]
-    assert mse[0] < mse[1] < mse[2]
-    # Uniform quantisation: every bit halves the step, i.e. quarters the MSE.
+    for tread in (False, True):
+        mse = [((_nested(b, tread).qdq(x) - x) ** 2).mean().item() for b in (8, 4, 2)]
+        assert mse[0] < mse[1] < mse[2]
+    # Mid-rise: every bit halves the step, i.e. quarters the MSE.
+    mse = [((_nested(b, False).qdq(x) - x) ** 2).mean().item() for b in (8, 4, 2)]
     assert 150 < mse[1] / mse[0] < 350
     assert 8 < mse[2] / mse[1] < 24
 
@@ -88,7 +127,7 @@ def test_degenerate_groups():
     x = torch.zeros(4, 128)
     x[1] = 3.0
     x[2, :64] = -1e-9
-    for codec in (I8, I4, I2, AffineInt("a4", 4), FP8):
+    for codec in (I8, I4, I2, _nested(4, True), _nested(2, True), _nested(4, False), AffineInt("a4", 4), FP8):
         xh = codec.qdq(x)
         assert torch.isfinite(xh).all()
         assert (xh - x).abs().max() <= 3.0  # no blow-up

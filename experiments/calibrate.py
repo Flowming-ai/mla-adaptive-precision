@@ -53,7 +53,8 @@ def main() -> None:
     table = measure_sensitivity(model, calib, geometry, progress=True, **kw)
     table.meta.update({"model": args.model, "windows": args.windows, "length": args.length,
                        "split": "wikitext-103 train", "seed": args.seed,
-                       "latent_basis": model.latent_basis_meta})
+                       "latent_basis": model.latent_basis_meta,
+                       "codes": "tread" if geometry.tread else "rise"})
     tag = f"{model_tag(args.model)}_g{geometry.content_group}{args.tag}"
     table.save(RESULTS / f"sensitivity_{tag}.json")
 

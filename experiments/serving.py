@@ -200,11 +200,12 @@ def main() -> None:
     geometry = geometry_of(cfg, args.content_group)
     table = SensitivityTable.load(args.sensitivity) if args.sensitivity else None
     check_same_basis(table, model)
-    if state["settings"].get("latent_basis") != model.latent_basis_meta:
+    storage = {"latent_basis": model.latent_basis_meta, "codes": "tread" if geometry.tread else "rise"}
+    if {k: state["settings"].get(k) for k in storage} != storage:
         if state["tokens"]:
-            print("the saved runs used another latent basis: starting again", flush=True)
+            print("the saved runs used another latent basis or rounding rule: starting again", flush=True)
         state = {"settings": settings, "service": None, "rows": {}, "timeline": {}, "tokens": {}}
-    state["settings"]["latent_basis"] = model.latent_basis_meta
+    state["settings"].update(storage)
     docs = documents_for(model, tokenizer, "test")
     stream = [torch.cat(docs)]  # one long token stream; requests are windows of it
 

@@ -53,7 +53,7 @@ from mlakv.config import MLAConfig
 from mlakv.kernels import convert as kc
 from mlakv.kernels import decode as kd
 from mlakv.model.mla import latent_attention
-from mlakv.quant.codecs import group_size_for, nested_decode, unpack_codes
+from mlakv.quant.codecs import default_tread, group_size_for, nested_decode, unpack_codes
 
 CONTENT, ROPE = 0, 1
 PATH_INDEX = {"c": CONTENT, "r": ROPE}
@@ -110,6 +110,7 @@ class ArenaCache:
         block: int | None = None,
         num_warps: int | None = None,
         content_group: int | None = None,
+        tread: bool | None = None,
     ) -> None:
         """
         Args:
@@ -129,6 +130,9 @@ class ArenaCache:
                 (default 64, i.e. ``d_c / 64`` scales per token).  ``d_c`` selects
                 one scale per token, which lets the decode kernel fold the scale
                 into the scores (faster) at the price of a coarser quantiser.
+            tread: rounding rule of the integer codes: mid-tread (255/15/3 levels
+                around zero) instead of mid-rise (256/16/4 levels); see
+                :mod:`mlakv.quant.codecs`.  ``None`` takes the project default.
         """
         self.config = config
         self.L = config.num_hidden_layers
@@ -142,6 +146,7 @@ class ArenaCache:
         self.unit = unit_bytes
         self.device = torch.device(device)
         self.profile = profile
+        self.tread = default_tread() if tread is None else tread
         self.block = block
         self.num_warps = num_warps
         if page_size % 16:
@@ -462,7 +467,7 @@ class ArenaCache:
                 H=self.H, dc=self.dims[0], dr=self.dims[1],
                 gc=self.groups[0], gr=self.groups[1],
                 c_bits=c_bits, r_bits=r_bits, page=self.page, unit=self.unit,
-                block=self.block, num_warps=self.num_warps,
+                block=self.block, num_warps=self.num_warps, tread=self.tread,
             )
         out = torch.empty(len(self._active), self.H, self.dims[0], dtype=torch.float32, device=self.device)
         kd.merge_partials(part, m, l, spans, out)
@@ -704,12 +709,13 @@ class ArenaCache:
                 kc.encode_pages(
                     self.arena, self.arena_bf16, self.arena_f16, worklist,
                     dim=self.dims[p], group=self.groups[p], bits=to_bits,
-                    page=self.page, unit=self.unit,
+                    page=self.page, unit=self.unit, tread=self.tread,
                 )
             else:
                 kc.truncate_pages(
                     self.arena, worklist, dim=self.dims[p],
                     from_bits=from_bits, to_bits=to_bits, page=self.page, unit=self.unit,
+                    tread=self.tread,
                 )
             if self.profile:
                 torch.cuda.synchronize()
@@ -777,6 +783,6 @@ class ArenaCache:
                         self.page * ng, device=self.device
                     ).view(1, self.page, ng)
                     scale = self.arena_f16[sidx].float()
-                    dense[rows] = nested_decode(codes, scale, b, g)
+                    dense[rows] = nested_decode(codes, scale, b, g, self.tread)
             result.append(dense[:n])
         return result[0], result[1]
