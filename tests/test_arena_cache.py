@@ -174,7 +174,7 @@ def test_integer_only_reads_are_tight():
     """With everything but the tail page at 8 bit the float16 path dominates the read."""
     pair = Pair(_config())
     pair.add(0)
-    pair.step([0], n=16 * 12)
+    pair.step([0], n=16 * 12 + 1)  # 12 full pages and a tail page holding one token
     for layer in range(2):
         pair.demote(layer, "c", 0, range(0, 12), 8)
         pair.demote(layer, "r", 0, range(0, 12), 8)
@@ -195,7 +195,7 @@ def test_memory_accounting_and_freeing():
     assert freed == 2 * (PAGE * 64 * 2 - PAGE * 32 - PAGE * 2)
     assert pair.arena.demote(0, "c", [(0, 0)], 8) == 0  # precision never goes up
     with pytest.raises(ValueError):
-        pair.arena.demote(0, "c", [(0, 4)], 4)  # page 4 does not exist / is the tail
+        pair.arena.demote(0, "c", [(0, 3)], 4)  # the last allocated page is the tail page
     stats = pair.arena.stats
     assert stats.pages == 2 and stats.bytes_freed == freed
     pair.arena.free_sequence(0)
@@ -216,8 +216,8 @@ def test_budget_blocks_growth_until_memory_is_freed():
         pair.arena.set_active([0])
         pair.arena._grow(pair.arena._slot_of[0], 1)
     for layer in range(2):
-        pair.arena.demote(layer, "c", [(0, p) for p in range(4)], 4)
-        pair.ref.set_page_codec(0, layer, "c", range(4), I4)
+        pair.arena.demote(layer, "c", [(0, p) for p in range(3)], 4)
+        pair.ref.set_page_codec(0, layer, "c", range(3), I4)
     for out_a, out_r in pair.step([0]):  # now there is room again
         _close(out_a, out_r, TOL_BF16)
     assert pair.arena.bytes_used() <= pair.arena.budget_bytes
@@ -257,3 +257,40 @@ def test_wide_cache_dimensions():
         a, b = both(1)
         _close(a, b, TOL_BF16)
     assert np.array_equal(arena.page_bits(0, 0, "c"), [2, 2, 2, 4, 4, 4, 8, 8, 16, 16])
+
+
+@pytest.mark.parametrize("c_bits,r_bits", [(8, 16), (4, 8), (2, 4), (2, 2)])
+def test_one_scale_per_token_uses_the_folded_kernel_path(c_bits, r_bits):
+    """content_group = d_c: the scale is folded into the scores instead of the tile."""
+    from mlakv.quant.codecs import NestedInt
+
+    cfg = _config(dc=512, dr=64, layers=1)
+    arena = ArenaCache(cfg, 1 << 26, max_slots=2, max_tokens=2048, page_size=64,
+                       split_pages=4, content_group=512)
+    ref = ReferenceCache(cfg, page_size=64, device="cuda", dtype=torch.bfloat16)
+    g = torch.Generator(device="cuda").manual_seed(2)
+    for cache in (arena, ref):
+        cache.add_sequence(0, 2048)
+        cache.set_active([0])
+
+    def rnd(*shape, s=1.0):
+        return (torch.randn(*shape, generator=g, device="cuda") * s).to(torch.bfloat16)
+
+    def both(n):
+        q_c, q_r, c, r = rnd(1, n, 16, 512, s=0.1), rnd(1, n, 16, 64, s=0.1), rnd(1, n, 512), rnd(1, n, 64, s=8)
+        return arena.attend_and_append(0, q_c, q_r, c, r), ref.attend_and_append(0, q_c, q_r, c, r)
+
+    both(64 * 6 + 3)
+    pages = range(0, 5)
+    arena.demote(0, "c", [(0, p) for p in pages], c_bits)
+    ref.set_page_codec(0, 0, "c", pages, NestedInt(f"i{c_bits}", c_bits, group=512))
+    if r_bits != 16:
+        arena.demote(0, "r", [(0, p) for p in pages], r_bits)
+        ref.set_page_codec(0, 0, "r", pages, CODEC[r_bits])
+    c, r = arena.materialize(0, 0)
+    assert torch.equal(c, ref._seqs[0].layers[0].view["c"][: c.shape[0]])
+    assert torch.equal(r, ref._seqs[0].layers[0].view["r"][: r.shape[0]])
+    assert arena.bytes_used() == ref.bytes_used()  # one float16 scale per token and path
+    for _ in range(2):
+        a, b = both(1)
+        _close(a, b, TOL_BF16)

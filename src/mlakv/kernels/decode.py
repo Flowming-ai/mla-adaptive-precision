@@ -33,11 +33,28 @@ Design
 
       M = max_k m_k,   w_k = exp(m_k - M),   O = sum_k w_k o_k / sum_k w_k l_k
 
-* **De-quantisation in registers.**  Codes are loaded as bytes, unpacked with
-  shifts and masks, converted to float16 and multiplied by their group scale
-  right before the tensor-core products.  No de-quantised copy of the cache is
-  ever written to memory, so a low-precision page costs proportionally less
-  memory traffic.
+* **De-quantisation in registers, streams instead of re-ordering.**  Codes are
+  loaded as bytes and never written back de-quantised, so a low-precision page
+  costs proportionally less memory traffic.  A byte holds ``8 / bits`` codes of
+  *neighbouring* coordinates.  Instead of re-ordering them into one tile, the
+  kernel treats field ``f`` of all bytes as its own *stream*: it covers the
+  coordinates ``f, f + NS, f + 2 NS, ...`` (``NS = 8 / bits`` streams).  A dot
+  product is a sum over coordinates, so it can be taken stream by stream
+  against the matching strided slice of the query, and each stream accumulates
+  its own slice of the output.  Extracting a stream is one shift and one mask.
+* **Scale folding.**  A code ``u`` stands for ``(2u + 1 - 2^bits) * step`` with
+  ``step = scale / 2^bits``.  When a token has a *single* scale for a path
+  (always true for the RoPE key, true for the content latent when the cache is
+  configured with one scale per token), the multiplication is moved out of the
+  ``[tokens, d]`` tile onto the ``[H, tokens]`` score tile::
+
+      s[h, t] = step[t] * (q[h] . v[t]),      o[h] = sum_t (p[h, t] * step[t]) v[t]
+
+  with ``v`` the exact odd integers.  This removes one multiply per cached
+  number, which measurements showed to be the dominant cost of the integer
+  path.  With one scale per group of 64 coordinates the product has to be
+  formed element-wise; both variants are implemented and compared in the
+  experiments (accuracy of finer scales versus speed of folding).
 
 Numerics: operands are float16 (integer pages) or bfloat16 (exact pages),
 products are accumulated in float32, the softmax runs in float32.
@@ -49,7 +66,9 @@ import torch
 import triton
 import triton.language as tl
 
-#: int32 fields per work-list entry: slot, row, first page, pages, output index, 3 unused.
+#: int32 fields per work-list entry: slot, row, first page, number of full pages,
+#: output index, tail flag (1 = the page after the full pages is the partly filled
+#: tail page; only meaningful for the exact variant), 2 unused.
 WORKLIST_FIELDS = 8
 # Triton kernels may only read module-level values that are wrapped as constexpr.
 WL_STRIDE = tl.constexpr(WORKLIST_FIELDS)
@@ -57,57 +76,66 @@ NEG_BIG = tl.constexpr(-1.0e30)  # stands in for -infinity (keeps exp(m - m_new)
 
 
 @triton.jit
-def _unpack(raw, BITS: tl.constexpr):
-    """Byte tile ``[n, D * BITS / 8]`` -> integer codes ``[n, D]`` in natural order."""
-    if BITS == 8:
-        u = raw.to(tl.int32)
-    elif BITS == 4:
-        lo = (raw & 0xF).to(tl.int32)
-        hi = ((raw >> 4) & 0xF).to(tl.int32)
-        u = tl.interleave(lo, hi)  # (lo_0, hi_0, lo_1, hi_1, ...)
-    else:  # 2 bits: four codes per byte
+def _stream(
+    raw,  # [BLOCK, NBYTES] code bytes of one path
+    step,  # scale / 2^BITS: [BLOCK] when FOLD else [BLOCK, NG]
+    f: tl.constexpr,  # field (stream) index inside the byte
+    BITS: tl.constexpr,
+    FOLD: tl.constexpr,
+    BLOCK: tl.constexpr,
+    NG: tl.constexpr,  # scale groups per token
+    GS: tl.constexpr,  # coordinates of one group that fall into one stream
+):
+    """Operand tile ``[BLOCK, NBYTES]`` of stream ``f`` as float16.
+
+    With ``FOLD`` the tile holds the exact odd integers ``2u + 1 - 2^BITS`` and
+    the caller applies ``step`` to the scores; otherwise the tile holds the
+    de-quantised values.  Either way a token with ``step == 0`` (masked out)
+    contributes nothing.
+    """
+    code = ((raw >> (f * BITS)) & ((1 << BITS) - 1)).to(tl.int32)
+    odd = 2 * code + 1 - (1 << BITS)
+    if FOLD:
+        tile = odd.to(tl.float16)
+    else:
+        # Float32 product of an 8-bit integer and an 11-bit significand is exact;
+        # rounding it once to float16 is the IEEE float16 product, i.e. exactly
+        # what mlakv.quant.codecs.nested_decode computes.
+        wide = tl.reshape(tl.broadcast_to(step[:, :, None], [BLOCK, NG, GS]), [BLOCK, NG * GS])
+        tile = (odd.to(tl.float32) * wide).to(tl.float16)
+    return tile
+
+
+@triton.jit
+def _full(
+    raw,  # [BLOCK, NBYTES] code bytes of one path
+    step,
+    BITS: tl.constexpr,
+    FOLD: tl.constexpr,
+    BLOCK: tl.constexpr,
+    NG: tl.constexpr,
+    G: tl.constexpr,
+):
+    """All coordinates of a sub-byte path as one tile in natural order.
+
+    Fallback for paths so narrow that a single stream would have fewer than 16
+    columns, the minimum a tensor-core product accepts (only the small test
+    configurations hit this).  The fields are re-ordered with ``tl.interleave``.
+    """
+    if BITS == 4:
+        code = tl.interleave((raw & 0xF).to(tl.int32), ((raw >> 4) & 0xF).to(tl.int32))
+    else:
         f0 = (raw & 3).to(tl.int32)
         f1 = ((raw >> 2) & 3).to(tl.int32)
         f2 = ((raw >> 4) & 3).to(tl.int32)
         f3 = ((raw >> 6) & 3).to(tl.int32)
-        u = tl.interleave(tl.interleave(f0, f2), tl.interleave(f1, f3))
-    return u
-
-
-@triton.jit
-def _load_tile(
-    arena_u8_ptr,
-    arena_bf16_ptr,
-    arena_f16_ptr,
-    off,  # arena offset of the page payload, in units
-    soff,  # arena offset of the page's scales, in units (ignored for BITS == 16)
-    offs_i,  # [BLOCK] token indices inside the page
-    valid,  # [BLOCK] mask of tokens that exist
-    D: tl.constexpr,
-    G: tl.constexpr,
-    BITS: tl.constexpr,
-    BLOCK: tl.constexpr,
-    UNIT: tl.constexpr,
-):
-    """Load ``[BLOCK, D]`` tokens of one path as tensor-core operands.
-
-    Returns bfloat16 values for exact pages and de-quantised float16 values for
-    integer pages.  Masked-out tokens are returned as zeros.
-    """
-    if BITS == 16:
-        ptr = arena_bf16_ptr + off * (UNIT // 2) + offs_i[:, None] * D + tl.arange(0, D)[None, :]
-        tile = tl.load(ptr, mask=valid[:, None], other=0.0)
+        code = tl.interleave(tl.interleave(f0, f2), tl.interleave(f1, f3))
+    odd = 2 * code + 1 - (1 << BITS)
+    if FOLD:
+        tile = odd.to(tl.float16)
     else:
-        NBYTES: tl.constexpr = D * BITS // 8
-        NG: tl.constexpr = D // G
-        ptr = arena_u8_ptr + off * UNIT + offs_i[:, None] * NBYTES + tl.arange(0, NBYTES)[None, :]
-        raw = tl.load(ptr, mask=valid[:, None], other=0)
-        integer = (2 * _unpack(raw, BITS) + 1 - (1 << BITS)).to(tl.float16)  # odd, exact
-        sptr = arena_f16_ptr + soff * (UNIT // 2) + offs_i[:, None] * NG + tl.arange(0, NG)[None, :]
-        # Masked tokens get scale 0, which turns their (meaningless) codes into zeros.
-        step = tl.load(sptr, mask=valid[:, None], other=0.0) * (1.0 / (1 << BITS))  # [BLOCK, NG]
-        step = tl.reshape(tl.broadcast_to(step[:, :, None], [BLOCK, NG, G]), [BLOCK, D])
-        tile = integer * step  # float16 product, rounded once: same as codecs.nested_decode
+        wide = tl.reshape(tl.broadcast_to(step[:, :, None], [BLOCK, NG, G]), [BLOCK, NG * G])
+        tile = (odd.to(tl.float32) * wide).to(tl.float16)
     return tile
 
 
@@ -148,24 +176,58 @@ def _decode_partial_kernel(
     n = tl.load(ntok_ptr + slot)
 
     DQ: tl.constexpr = DC + DR
+    # Streams per path (1 for bfloat16 and 8-bit pages, 2 for 4-bit, 4 for 2-bit)
+    # and the width of one stream.
+    CB: tl.constexpr = DC * C_BITS // 8  # bytes per token of an integer content page
+    RB: tl.constexpr = DR * R_BITS // 8
+    # A stream needs at least 16 columns; narrower paths use one re-ordered tile.
+    NSC: tl.constexpr = 1 if (C_BITS == 16 or CB < 16) else 8 // C_BITS
+    NSR: tl.constexpr = 1 if (R_BITS == 16 or RB < 16) else 8 // R_BITS
+    FULL_C: tl.constexpr = C_BITS < 8 and NSC == 1
+    FULL_R: tl.constexpr = R_BITS < 8 and NSR == 1
+    WC: tl.constexpr = DC // NSC  # columns of one content stream / accumulator
+    WR: tl.constexpr = DR // NSR
+    NGC: tl.constexpr = DC // GC
+    NGR: tl.constexpr = DR // GR
+    FOLD_C: tl.constexpr = NGC == 1
+    FOLD_R: tl.constexpr = NGR == 1
     offs_h = tl.arange(0, H)
-    offs_dc = tl.arange(0, DC)
-    offs_dr = tl.arange(0, DR)
-    q_row = row * (H * DQ) + offs_h[:, None] * DQ
-    # The query operand must have the dtype of the tile it is multiplied with.
-    if C_BITS == 16:
-        qc = tl.load(q_bf16_ptr + q_row + offs_dc[None, :])
-    else:
-        qc = tl.load(q_f16_ptr + q_row + offs_dc[None, :])
-    if R_BITS == 16:
-        qr = tl.load(q_bf16_ptr + q_row + DC + offs_dr[None, :])
-    else:
-        qr = tl.load(q_f16_ptr + q_row + DC + offs_dr[None, :])
+    offs_wc = tl.arange(0, WC)
+    offs_wr = tl.arange(0, WR)
+    offs_blk = tl.arange(0, BLOCK)
 
-    acc = tl.zeros([H, DC], dtype=tl.float32)
+    # Queries, one strided slice per stream, in the dtype of the tiles they meet.
+    qrow = row * (H * DQ) + offs_h[:, None] * DQ
+    if C_BITS == 16:
+        qc0 = tl.load(q_bf16_ptr + qrow + offs_wc[None, :])
+    else:
+        qc0 = tl.load(q_f16_ptr + qrow + (offs_wc * NSC)[None, :])
+        if NSC > 1:
+            qc1 = tl.load(q_f16_ptr + qrow + (offs_wc * NSC + 1)[None, :])
+        if NSC > 2:
+            qc2 = tl.load(q_f16_ptr + qrow + (offs_wc * NSC + 2)[None, :])
+            qc3 = tl.load(q_f16_ptr + qrow + (offs_wc * NSC + 3)[None, :])
+    if R_BITS == 16:
+        qr0 = tl.load(q_bf16_ptr + qrow + DC + offs_wr[None, :])
+    else:
+        qr0 = tl.load(q_f16_ptr + qrow + DC + (offs_wr * NSR)[None, :])
+        if NSR > 1:
+            qr1 = tl.load(q_f16_ptr + qrow + DC + (offs_wr * NSR + 1)[None, :])
+        if NSR > 2:
+            qr2 = tl.load(q_f16_ptr + qrow + DC + (offs_wr * NSR + 2)[None, :])
+            qr3 = tl.load(q_f16_ptr + qrow + DC + (offs_wr * NSR + 3)[None, :])
+
+    # One output accumulator per content stream.
+    acc0 = tl.zeros([H, WC], dtype=tl.float32)
+    if NSC > 1:
+        acc1 = tl.zeros([H, WC], dtype=tl.float32)
+    if NSC > 2:
+        acc2 = tl.zeros([H, WC], dtype=tl.float32)
+        acc3 = tl.zeros([H, WC], dtype=tl.float32)
     m = tl.full([H], NEG_BIG, dtype=tl.float32)
     l = tl.zeros([H], dtype=tl.float32)
 
+    # ---- full pages: every token is valid, so nothing is masked ----------------
     for p in range(page0, page0 + npages):
         row_p = slot * PMAX + p
         c_off = tl.load(c_off_ptr + row_p).to(tl.int64)
@@ -173,31 +235,144 @@ def _decode_partial_kernel(
         r_off = tl.load(r_off_ptr + row_p).to(tl.int64)
         r_soff = tl.load(r_soff_ptr + row_p).to(tl.int64)
         for t0 in tl.static_range(0, PAGE, BLOCK):
-            offs_i = t0 + tl.arange(0, BLOCK)
-            valid = (p * PAGE + offs_i) < n
-            c = _load_tile(
-                arena_u8_ptr, arena_bf16_ptr, arena_f16_ptr,
-                c_off, c_soff, offs_i, valid, DC, GC, C_BITS, BLOCK, UNIT,
-            )  # [BLOCK, DC]
-            r = _load_tile(
-                arena_u8_ptr, arena_bf16_ptr, arena_f16_ptr,
-                r_off, r_soff, offs_i, valid, DR, GR, R_BITS, BLOCK, UNIT,
-            )  # [BLOCK, DR]
+            offs_i = t0 + offs_blk  # token index inside the page
+            # Always true on a full page.  It is used as the mask of the
+            # one-scale-per-token loads below for a purely practical reason:
+            # Triton 3.9 generates about 25 % faster code for the masked form of
+            # that 1-D load than for the unmasked or the 2-D form (measured on
+            # sm_120, see docs/DESIGN.md "Kernel tuning").  The mask does not
+            # change any value.
+            full = (p * PAGE + offs_i) < n
 
-            # Scores of all heads against this tile, accumulated in float32.
-            s = tl.dot(qc, tl.trans(c)) + tl.dot(qr, tl.trans(r))  # [H, BLOCK]
-            s = tl.where(valid[None, :], s, NEG_BIG)
+            # ---- content tile(s) and their scores -------------------------------
+            if C_BITS == 16:
+                c0 = tl.load(
+                    arena_bf16_ptr + c_off * (UNIT // 2) + offs_i[:, None] * DC + offs_wc[None, :]
+                )
+                s = tl.dot(qc0, tl.trans(c0))
+            else:
+                raw_c = tl.load(
+                    arena_u8_ptr + c_off * UNIT + offs_i[:, None] * CB + tl.arange(0, CB)[None, :]
+                )
+                sc_ptr = arena_f16_ptr + c_soff * (UNIT // 2)
+                if FOLD_C:  # one scale per token
+                    step_c = tl.load(sc_ptr + offs_i, mask=full, other=0.0).to(tl.float32) * (
+                        1.0 / (1 << C_BITS)
+                    )
+                else:  # NGC scales per token
+                    step_c = tl.load(
+                        sc_ptr + offs_i[:, None] * NGC + tl.arange(0, NGC)[None, :]
+                    ).to(tl.float32) * (1.0 / (1 << C_BITS))
+                if FULL_C:
+                    c0 = _full(raw_c, step_c, C_BITS, FOLD_C, BLOCK, NGC, GC)
+                else:
+                    c0 = _stream(raw_c, step_c, 0, C_BITS, FOLD_C, BLOCK, NGC, GC // NSC)
+                s = tl.dot(qc0, tl.trans(c0))
+                if NSC > 1:
+                    c1 = _stream(raw_c, step_c, 1, C_BITS, FOLD_C, BLOCK, NGC, GC // NSC)
+                    s += tl.dot(qc1, tl.trans(c1))
+                if NSC > 2:
+                    c2 = _stream(raw_c, step_c, 2, C_BITS, FOLD_C, BLOCK, NGC, GC // NSC)
+                    c3 = _stream(raw_c, step_c, 3, C_BITS, FOLD_C, BLOCK, NGC, GC // NSC)
+                    s += tl.dot(qc2, tl.trans(c2)) + tl.dot(qc3, tl.trans(c3))
+                if FOLD_C:
+                    s = s * step_c[None, :]
 
-            # Online softmax (Milakov & Gimelshein): rescale what was accumulated
-            # under the old maximum, then add this tile.
+            # ---- RoPE tile(s): they only contribute to the scores ---------------
+            if R_BITS == 16:
+                r0 = tl.load(
+                    arena_bf16_ptr + r_off * (UNIT // 2) + offs_i[:, None] * DR + offs_wr[None, :]
+                )
+                s += tl.dot(qr0, tl.trans(r0))
+            else:
+                raw_r = tl.load(
+                    arena_u8_ptr + r_off * UNIT + offs_i[:, None] * RB + tl.arange(0, RB)[None, :]
+                )
+                sr_ptr = arena_f16_ptr + r_soff * (UNIT // 2)
+                if FOLD_R:
+                    step_r = tl.load(sr_ptr + offs_i, mask=full, other=0.0).to(tl.float32) * (
+                        1.0 / (1 << R_BITS)
+                    )
+                else:
+                    step_r = tl.load(
+                        sr_ptr + offs_i[:, None] * NGR + tl.arange(0, NGR)[None, :]
+                    ).to(tl.float32) * (1.0 / (1 << R_BITS))
+                if FULL_R:
+                    r0 = _full(raw_r, step_r, R_BITS, FOLD_R, BLOCK, NGR, GR)
+                else:
+                    r0 = _stream(raw_r, step_r, 0, R_BITS, FOLD_R, BLOCK, NGR, GR // NSR)
+                sr = tl.dot(qr0, tl.trans(r0))
+                if NSR > 1:
+                    r1 = _stream(raw_r, step_r, 1, R_BITS, FOLD_R, BLOCK, NGR, GR // NSR)
+                    sr += tl.dot(qr1, tl.trans(r1))
+                if NSR > 2:
+                    r2 = _stream(raw_r, step_r, 2, R_BITS, FOLD_R, BLOCK, NGR, GR // NSR)
+                    r3 = _stream(raw_r, step_r, 3, R_BITS, FOLD_R, BLOCK, NGR, GR // NSR)
+                    sr += tl.dot(qr2, tl.trans(r2)) + tl.dot(qr3, tl.trans(r3))
+                if FOLD_R:
+                    sr = sr * step_r[None, :]
+                s += sr
+
+            # ---- online softmax (Milakov & Gimelshein): rescale what was
+            # ---- accumulated under the old maximum, then add this tile ------------
             m_new = tl.maximum(m, tl.max(s, axis=1))
             alpha = tl.exp(m - m_new)
-            prob = tl.where(valid[None, :], tl.exp(s - m_new[:, None]), 0.0)
+            prob = tl.exp(s - m_new[:, None])
             l = l * alpha + tl.sum(prob, axis=1)
-            acc = acc * alpha[:, None] + tl.dot(prob.to(c.dtype), c)
             m = m_new
 
-    tl.store(out_ptr + oidx * (H * DC) + offs_h[:, None] * DC + offs_dc[None, :], acc)
+            # ---- values: accumulate every content stream ------------------------
+            if C_BITS == 16:
+                acc0 = acc0 * alpha[:, None] + tl.dot(prob.to(tl.bfloat16), c0)
+            else:
+                if FOLD_C:
+                    pv = (prob * step_c[None, :]).to(tl.float16)  # scale moved onto the weights
+                else:
+                    pv = prob.to(tl.float16)
+                acc0 = acc0 * alpha[:, None] + tl.dot(pv, c0)
+                if NSC > 1:
+                    acc1 = acc1 * alpha[:, None] + tl.dot(pv, c1)
+                if NSC > 2:
+                    acc2 = acc2 * alpha[:, None] + tl.dot(pv, c2)
+                    acc3 = acc3 * alpha[:, None] + tl.dot(pv, c3)
+
+    # ---- tail page: the page that is being filled is always bfloat16 and only
+    # ---- partly valid.  It is handled here, with masks, by the exact variant;
+    # ---- `tail` is 0 or 1, so the loop body runs at most once. -----------------
+    if C_BITS == 16 and R_BITS == 16:
+        tail = tl.load(wl_ptr + w * WL_STRIDE + 5)
+        for p in range(page0 + npages, page0 + npages + tail):
+            row_p = slot * PMAX + p
+            c_off = tl.load(c_off_ptr + row_p).to(tl.int64)
+            r_off = tl.load(r_off_ptr + row_p).to(tl.int64)
+            for t0 in tl.static_range(0, PAGE, BLOCK):
+                offs_i = t0 + offs_blk
+                valid = (p * PAGE + offs_i) < n
+                c0 = tl.load(
+                    arena_bf16_ptr + c_off * (UNIT // 2) + offs_i[:, None] * DC + offs_wc[None, :],
+                    mask=valid[:, None], other=0.0,
+                )
+                r0 = tl.load(
+                    arena_bf16_ptr + r_off * (UNIT // 2) + offs_i[:, None] * DR + offs_wr[None, :],
+                    mask=valid[:, None], other=0.0,
+                )
+                s = tl.dot(qc0, tl.trans(c0)) + tl.dot(qr0, tl.trans(r0))
+                s = tl.where(valid[None, :], s, NEG_BIG)
+                m_new = tl.maximum(m, tl.max(s, axis=1))
+                alpha = tl.exp(m - m_new)
+                prob = tl.where(valid[None, :], tl.exp(s - m_new[:, None]), 0.0)
+                l = l * alpha + tl.sum(prob, axis=1)
+                m = m_new
+                acc0 = acc0 * alpha[:, None] + tl.dot(prob.to(tl.bfloat16), c0)
+
+    # Stream f holds the output coordinates f, f + NSC, f + 2 NSC, ...
+    obase = out_ptr + oidx * (H * DC) + offs_h[:, None] * DC
+    tl.store(obase + (offs_wc * NSC)[None, :], acc0)
+    if NSC > 1:
+        tl.store(obase + (offs_wc * NSC + 1)[None, :], acc1)
+    if NSC > 2:
+        tl.store(obase + (offs_wc * NSC + 2)[None, :], acc2)
+        tl.store(obase + (offs_wc * NSC + 3)[None, :], acc3)
     tl.store(m_ptr + oidx * H + offs_h, m)
     tl.store(l_ptr + oidx * H + offs_h, l)
 
@@ -265,9 +440,10 @@ def _append_kernel(
 # Host-side wrappers
 # ----------------------------------------------------------------------
 def pick_block(page: int, dc: int) -> int:
-    """Tokens per tile: the largest of 64/32/16 that divides the page and keeps
-    the content tile at or below 16K operands (a tile lives in registers)."""
-    for block in (64, 32, 16):
+    """Tokens per tile: 32 if it divides the page and keeps the content tile at or
+    below 16K operands (a tile lives in registers), else 16.  Tiles of 64 tokens
+    exceeded the shared memory Triton needs for its layout conversions."""
+    for block in (32, 16):
         if page % block == 0 and block * dc <= 16384:
             return block
     if page % 16 == 0:
@@ -307,7 +483,7 @@ def decode_partial(
     """Launch the ``(c_bits, r_bits)`` kernel variant on ``count`` work-list entries."""
     block = block or pick_block(page, dc)
     if num_warps is None:
-        num_warps = 8 if block * dc >= 8192 else 4
+        num_warps = 4  # fastest in the tuning sweep for every precision (docs/DESIGN.md)
     _decode_partial_kernel[(count,)](
         q_bf16, q_f16, arena, arena_bf16, arena_f16,
         c_off, c_soff, r_off, r_soff, ntok, worklist, out, m, l,

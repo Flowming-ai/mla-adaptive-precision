@@ -27,8 +27,9 @@ Layout
 
 Invariants
 ----------
-* The page that is being filled (the tail page) is always bfloat16; only full
-  pages are ever demoted.
+* The last allocated page of a sequence (the tail page, which receives new
+  tokens) is always bfloat16; every page before it is full, and only those are
+  ever demoted.
 * Precision only goes down: 16 -> 8 -> 4 -> 2 bits.
 * ``bytes_used`` equals the allocator's count of live bytes at all times.
 """
@@ -98,6 +99,9 @@ class ArenaCache:
         unit_bytes: int = 128,
         device: torch.device | str = "cuda",
         profile: bool = False,
+        block: int | None = None,
+        num_warps: int | None = None,
+        content_group: int | None = None,
     ) -> None:
         """
         Args:
@@ -111,17 +115,27 @@ class ArenaCache:
             unit_bytes: allocation granularity of the arena.
             profile: synchronise the device around conversions and reads so that
                 their wall-clock time can be attributed (slower; for experiments).
+            block: tokens per kernel tile (default: chosen by ``kernels.decode.pick_block``).
+            num_warps: warps per GPU program of the decode kernel (default: by tile size).
+            content_group: coordinates of the content latent that share one scale
+                (default 64, i.e. ``d_c / 64`` scales per token).  ``d_c`` selects
+                one scale per token, which lets the decode kernel fold the scale
+                into the scores (faster) at the price of a coarser quantiser.
         """
         self.config = config
         self.L = config.num_hidden_layers
         self.H = config.num_attention_heads
         self.dims = (config.kv_lora_rank, config.qk_rope_head_dim)
-        self.groups = tuple(group_size_for(d) for d in self.dims)
+        self.groups = (content_group or group_size_for(self.dims[0]), group_size_for(self.dims[1]))
+        if self.dims[0] % self.groups[0]:
+            raise ValueError("content_group must divide the content width")
         self.page = page_size
         self.split_pages = split_pages
         self.unit = unit_bytes
         self.device = torch.device(device)
         self.profile = profile
+        self.block = block
+        self.num_warps = num_warps
         if page_size % 16:
             raise ValueError("page_size must be a multiple of 16")
         for d in self.dims:
@@ -321,12 +335,25 @@ class ArenaCache:
         k_r_new: torch.Tensor,
     ) -> torch.Tensor:
         """One new token per sequence: append it, then read the whole cache with kernels."""
-        c_off, c_soff = self.tab[layer, CONTENT, 0], self.tab[layer, CONTENT, 1]
-        r_off, r_soff = self.tab[layer, ROPE, 0], self.tab[layer, ROPE, 1]
         kd.append_tokens(
             c_new.contiguous(), k_r_new.contiguous(), self.arena_bf16,
-            c_off, r_off, self.ntok, self._active_slots_gpu, self.page, self.unit,
+            self.tab[layer, CONTENT, 0], self.tab[layer, ROPE, 0],
+            self.ntok, self._active_slots_gpu, self.page, self.unit,
         )
+        return self.read(layer, q_c, q_r)
+
+    def read(self, layer: int, q_c: torch.Tensor, q_r: torch.Tensor) -> torch.Tensor:
+        """Attention of one query per active sequence over its whole cache.
+
+        Args:
+            q_c: ``[B, H, d_c]`` absorbed content queries (bfloat16).
+            q_r: ``[B, H, d_r]`` RoPE queries (bfloat16).
+
+        Returns:
+            ``[B, H, d_c]`` float32 latent-space outputs.
+        """
+        c_off, c_soff = self.tab[layer, CONTENT, 0], self.tab[layer, CONTENT, 1]
+        r_off, r_soff = self.tab[layer, ROPE, 0], self.tab[layer, ROPE, 1]
         worklist, combos, spans, total = self._worklist(layer)
         q_bf16 = torch.cat([q_c, q_r], dim=-1).contiguous()  # [B, H, d_c + d_r]
         needs_f16 = any(cb != 16 or rb != 16 for cb, rb, _, _ in combos)
@@ -345,6 +372,7 @@ class ArenaCache:
                 H=self.H, dc=self.dims[0], dr=self.dims[1],
                 gc=self.groups[0], gr=self.groups[1],
                 c_bits=c_bits, r_bits=r_bits, page=self.page, unit=self.unit,
+                block=self.block, num_warps=self.num_warps,
             )
         out = torch.empty(len(self._active), self.H, self.dims[0], dtype=torch.float32, device=self.device)
         kd.merge_partials(part, m, l, spans, out)
@@ -352,6 +380,24 @@ class ArenaCache:
             torch.cuda.synchronize()
             self.read_seconds += time.perf_counter() - t0
         return out
+
+    def load_tokens(self, seq_id: int, c: torch.Tensor, k_r: torch.Tensor) -> None:
+        """Append tokens to *every layer* of a sequence without running attention.
+
+        ``c [n, d_c]`` and ``k_r [n, d_r]`` are stored as bfloat16 in all layers.
+        Used by the kernel benchmarks and tests to build caches of a given size
+        quickly; the model never calls this.
+        """
+        index = self._slot_of[seq_id]
+        slot = self._slots[index]
+        n = c.shape[0]
+        self._grow(index, n)
+        self._flush_tables()
+        c, k_r = c.to(torch.bfloat16), k_r.to(torch.bfloat16)
+        for layer in range(self.L):
+            self._write_chunk(layer, index, slot.length, c, k_r)
+        slot.length += n
+        self.ntok[index] += n
 
     def _prefill(
         self,
@@ -405,24 +451,36 @@ class ArenaCache:
     # ------------------------------------------------------------------
     # Work lists
     # ------------------------------------------------------------------
-    def _runs(self, layer: int, index: int) -> list[tuple[int, int, int, int]]:
-        """Splits ``(c_bits, r_bits, first_page, pages)`` of one sequence in one layer."""
+    def _runs(self, layer: int, index: int) -> list[tuple[int, int, int, int, int]]:
+        """Splits ``(c_bits, r_bits, first_page, full_pages, tail)`` of one sequence in one layer.
+
+        The last allocated page is the *tail page*: it may be partly filled, so
+        the kernel has to mask it.  It is always bfloat16 and is attached (as
+        ``tail = 1``) to the last split of the exact variant; every other page
+        is full and read without masks.
+        """
         slot = self._slots[index]
         cached = slot.runs.get(layer)
         if cached is not None and cached[0] == slot.layout_version:
             return cached[1]
         n = slot.num_pages
+        body = n - 1  # pages before the tail page
         cb = self.bits[layer, CONTENT, index, :n].astype(np.int32)
         rb = self.bits[layer, ROPE, index, :n].astype(np.int32)
-        combo = cb * 32 + rb
-        # Boundaries of runs of equal precision pair.
-        edges = np.flatnonzero(np.diff(combo)) + 1
-        starts = np.concatenate(([0], edges)).tolist()
-        stops = np.concatenate((edges, [n])).tolist()
-        runs = []
-        for a, z in zip(starts, stops):
-            for p0 in range(a, z, self.split_pages):
-                runs.append((int(cb[a]), int(rb[a]), p0, min(self.split_pages, z - p0)))
+        runs: list[tuple[int, int, int, int, int]] = []
+        if body > 0:
+            combo = cb[:body] * 32 + rb[:body]
+            edges = np.flatnonzero(np.diff(combo)) + 1  # boundaries of equal-precision runs
+            starts = np.concatenate(([0], edges)).tolist()
+            stops = np.concatenate((edges, [body])).tolist()
+            for a, z in zip(starts, stops):
+                for p0 in range(a, z, self.split_pages):
+                    runs.append((int(cb[a]), int(rb[a]), p0, min(self.split_pages, z - p0), 0))
+        last = runs[-1] if runs else None
+        if last is not None and last[0] == 16 and last[1] == 16 and last[2] + last[3] == body:
+            runs[-1] = (16, 16, last[2], last[3], 1)  # tail rides on the preceding exact split
+        else:
+            runs.append((16, 16, body, 0, 1))  # tail on its own
         slot.runs[layer] = (slot.layout_version, runs)
         return runs
 
@@ -438,10 +496,8 @@ class ArenaCache:
         for row, index in enumerate(self._active):
             runs = self._runs(layer, index)
             spans.append((out_index, len(runs)))
-            for c_bits, r_bits, p0, npg in runs:
-                by_combo[(c_bits, r_bits)].append(
-                    [index, row, p0, npg, out_index, 0, 0, 0]
-                )
+            for c_bits, r_bits, p0, npg, tail in runs:
+                by_combo[(c_bits, r_bits)].append([index, row, p0, npg, out_index, tail, 0, 0])
                 out_index += 1
         entries: list[list[int]] = []
         combos = []
@@ -484,9 +540,11 @@ class ArenaCache:
         for seq_id, page in pages:
             index = self._slot_of[seq_id]
             slot = self._slots[index]
-            # Only complete pages that are not the tail page may be demoted.
-            if page >= slot.length // self.page:
-                raise ValueError(f"page {page} of sequence {seq_id} is still being filled")
+            # The last allocated page is the tail page: it receives the next
+            # tokens and the kernels read it as bfloat16, so it stays exact even
+            # at the moment it happens to be full.
+            if page >= slot.num_pages - 1:
+                raise ValueError(f"page {page} of sequence {seq_id} is the tail page")
             current = int(self.bits[layer, p, index, page])
             if current > to_bits:
                 groups[current].append((index, page))
