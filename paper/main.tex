@@ -111,8 +111,8 @@ precision does not help. Fig.~\ref{fig:overview} summarizes the system.
 \centering
 \includegraphics[width=\textwidth]{../figures/overview.pdf}
 \caption{System overview. (a) Latent cache: pages of 64 tokens per sequence, layer
-and path, stored as bfloat16 or as nested 8/4/2-bit codes; a demotion rewrites a
-page in place and frees the tail of its block. (b) Control: sensitivities measured
+and path hold rotated latents as bfloat16 or as nested 8/4/2-bit codes; a demotion
+rewrites a page in place and frees the tail of its block. (b) Control: sensitivities measured
 on calibration text are compiled into a demotion ladder; the controller applies
 further rungs when the byte budget $B(t)$ is exceeded and writes new pages exactly
 again once there is slack. (c) Read: one kernel per precision pair de-quantizes in
@@ -351,28 +351,34 @@ same size).}
 loss increase for the exact cache, static plans and the adaptive controller under
 the dip and random-walk budget traces, three seeds. Pending.}
 
-\subsection{Ablations}
-\pend{Ladder without sensitivities; no separate RoPE budget; no hysteresis; scale
-granularity; protected window. Pending.}
-
 \section{Discussion}
 \subsection{Principal findings}
-\pend{To be written from the results.}
+\pend{To be written from the static and serving results.}
 
 \subsection{Error analysis}
-\pend{Which tasks and layers fail first; where the additive model mispredicts;
-cases in which adaptivity loses to a static plan.}
+\emph{Format.} The failure of nested codes in the unrotated basis is not a
+matter of error size (Sec.~\ref{sec:format}): what matters is whether a few
+tokens receive large score errors, and whether attention then moves towards or
+away from quantized tokens. \emph{Additivity.} The allocation assumes that the
+loss increases of single demotions add up. \pend{Predicted versus measured loss
+of ladder plans and where the prediction fails.} \emph{Where low precision does
+not pay.} On the H200 a quantized page is never read faster than an exact one, so
+a policy that keeps pages exact while memory allows also has the shorter decode
+step. \pend{Cases in which the adaptive policy loses to a static plan.}
 
 \subsection{Limitations}
-First, the engine is a single-GPU research engine without CUDA graphs; absolute
-latencies carry launch overhead that a production engine avoids, although all
-policies pay it equally. Second, the budget constrains bytes in use; returning
-physical memory to another tenant needs a mechanism such as \cite{elastickv}.
-Third, workloads are generated from public text rather than production traces.
-Fourth, the learned transformations of QuantMLA are not reproduced; they would
-improve the low-bit levels of every policy and are orthogonal to deciding when
-and where to spend bits. Fifth, results are for one MLA model family at 16
-heads; models with more heads spend more arithmetic per cached byte.
+First, the engine is a single-GPU research engine without CUDA graphs; a decode
+step spends most of its time launching kernels, which all policies pay equally
+but which hides differences in read time. Second, the budget constrains bytes in
+use; returning physical memory to another tenant needs a mechanism such as
+\cite{elastickv}. Third, workloads are generated from public text rather than
+production traces, and quality is next-token loss and LongBench-E, not
+task suites such as those of \cite{quantmla}. Fourth, the learned
+transformations of QuantMLA are not reproduced; they would improve the low-bit
+levels of every policy and could replace our fixed rotations. Fifth, results
+are for one MLA model family with 16 heads; models with more heads spend more
+arithmetic per cached byte. Sixth, compaction is done in one pass when an
+allocation would fail, which can delay a single step.
 
 \section{Conclusion}
 \pend{To be written from the results.}
