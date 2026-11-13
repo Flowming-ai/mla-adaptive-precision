@@ -28,7 +28,14 @@ from mlakv.data import longbench
 from mlakv.eval.configs import build_configs
 from mlakv.eval.generate import greedy_generate
 from mlakv.policy.plan import SensitivityTable
-from mlakv.utils.run import RESULTS, geometry_of, load_model, model_tag, write_rows
+from mlakv.utils.run import (
+    RESULTS,
+    check_same_basis,
+    geometry_of,
+    load_model,
+    model_tag,
+    write_rows,
+)
 
 
 def _json_or_none(line: str):
@@ -64,9 +71,10 @@ def main() -> None:
     cfg = model.config
     geometry = geometry_of(cfg, args.content_group)
     table = SensitivityTable.load(args.sensitivity) if args.sensitivity else None
+    check_same_basis(table, model)
     configs = build_configs(cfg.num_hidden_layers, geometry, table, recent_pages=args.recent_pages,
                             sink_pages=args.sink_pages, page_size=args.page_size,
-                            names=args.configs, z=args.z)
+                            names=args.configs, z=args.z, bases=model.latent_basis)
     newline_ids = set(tokenizer.encode("\n"))  # first-line tasks stop at a line break
 
     samples = []
@@ -86,6 +94,7 @@ def main() -> None:
     settings = {k: getattr(args, k) for k in (
         "model", "sensitivity", "max_prompt_tokens", "content_group", "recent_pages",
         "sink_pages", "z", "page_size", "seed", "per_bucket")}
+    settings["latent_basis"] = model.latent_basis_meta
     done: dict[tuple[str, str, int], dict] = {}
     if preds_path.exists() and not args.fresh:
         lines = preds_path.read_text().splitlines()

@@ -40,6 +40,11 @@ What we changed relative to the reference, and why
   kind.  Agreement is tested with a tolerance instead of bit equality.
 * The softmax temperature ``tau`` is folded into the query, so cache backends
   and kernels never need to know it.
+* Optionally the cache entries are kept in another basis
+  (:mod:`mlakv.model.basis`): the content latent as ``T c`` with ``T^-1`` folded
+  into ``W_UK`` and ``W_UV``, the RoPE key divided by one factor per rotation
+  plane with the factor folded into the query.  Attention scores and outputs
+  are the same; only the numbers a quantiser sees change.
 """
 
 from __future__ import annotations
@@ -51,6 +56,7 @@ import torch
 from torch import nn
 
 from mlakv.config import MLAConfig
+from mlakv.model.basis import LayerBasis
 from mlakv.model.layers import RMSNorm
 from mlakv.model.rope import RotaryTable, apply_rope, softmax_scale
 
@@ -113,6 +119,13 @@ class MLAAttention(nn.Module):
         self.o_proj = nn.Linear(H * self.d_v, D, bias=config.attention_bias, **kw)
 
         self.tau = softmax_scale(self.q_head_dim, config.rope_scaling)
+        # Change of basis of the cache entries (set_basis); None = the reference basis.
+        # Plain attributes, not buffers: they are derived from the weights and
+        # from the basis file and must not end up in a checkpoint.
+        self._basis_t: torch.Tensor | None = None  # T, [d_c, d_c]
+        self._w_uk_basis: torch.Tensor | None = None  # W_UK T^-1, [H, d_n, d_c]
+        self._w_uv_basis: torch.Tensor | None = None  # W_UV T^-1, [H, d_v, d_c]
+        self._rope_scale: torch.Tensor | None = None  # s, [d_r]
 
     # ------------------------------------------------------------------
     # Views of the up-projection used by the absorbed form
@@ -130,6 +143,27 @@ class MLAAttention(nn.Module):
         return self.kv_b_proj.weight.view(self.num_heads, self.d_n + self.d_v, self.d_c)[
             :, self.d_n :
         ]
+
+    def set_basis(self, basis: LayerBasis | None) -> None:
+        """Keep the cache entries of this layer in ``basis`` (``None``: the reference basis).
+
+        The folded matrices are held in float32 (float64 for a float64 model)
+        whatever the dtype of the weights: ``W T^-1`` is not representable in
+        bfloat16 without rounding every entry, which would change the model.
+        Call again after the weights have changed or moved to another device.
+        """
+        self._basis_t = self._w_uk_basis = self._w_uv_basis = self._rope_scale = None
+        if basis is None:
+            return
+        weight = self.kv_b_proj.weight
+        work = _float_work_dtype(weight.dtype)
+        if basis.content is not None:
+            t_inv = basis.content_inv.to(weight.device, work)
+            self._basis_t = basis.content.to(weight.device, work)
+            self._w_uk_basis = self.w_uk.to(work) @ t_inv
+            self._w_uv_basis = self.w_uv.to(work) @ t_inv
+        if basis.rope_scale is not None:
+            self._rope_scale = basis.rope_scale.to(weight.device, work)
 
     # ------------------------------------------------------------------
     # Shared front end: hidden states -> queries and cache entries
@@ -169,8 +203,22 @@ class MLAAttention(nn.Module):
         """
         q_nope, q_rope, c, k_rope = self._raw(x, positions, rope, max_pos)
         # Absorb W_UK into the query: q_c[h] = W_UK[h]^T q_nope[h].
-        q_c = torch.einsum("...hn,hnc->...hc", q_nope, self.w_uk)
-        return MLAProjections(q_c=q_c * self.tau, q_r=q_rope * self.tau, c=c, k_r=k_rope)
+        if self._w_uk_basis is None:
+            q_c = torch.einsum("...hn,hnc->...hc", q_nope, self.w_uk)
+        else:
+            # Cache entry T c, query (W_UK T^-1)^T q: the same score in another basis.
+            work = self._w_uk_basis.dtype
+            q_c = torch.einsum("...hn,hnc->...hc", q_nope.to(work), self._w_uk_basis)
+            c = (c.to(work) @ self._basis_t.T).to(x.dtype)
+        if self._rope_scale is not None:
+            # Scaling a rotation plane commutes with the rotation, so it can be
+            # applied to the rotated key and undone on the rotated query.
+            work = self._rope_scale.dtype
+            k_rope = (k_rope.to(work) / self._rope_scale).to(x.dtype)
+            q_rope = q_rope.to(work) * self._rope_scale
+        return MLAProjections(
+            q_c=(q_c * self.tau).to(x.dtype), q_r=(q_rope * self.tau).to(x.dtype), c=c, k_r=k_rope
+        )
 
     def output(self, o_latent: torch.Tensor) -> torch.Tensor:
         """Map latent-space attention outputs ``[..., H, d_c]`` to the residual stream.
@@ -178,8 +226,13 @@ class MLAAttention(nn.Module):
         Applies the absorbed value up-projection ``W_UV`` per head and then the
         output projection.
         """
-        o_latent = o_latent.to(self.kv_b_proj.weight.dtype)
-        v = torch.einsum("...hc,hvc->...hv", o_latent, self.w_uv)
+        if self._w_uv_basis is None:
+            o_latent = o_latent.to(self.kv_b_proj.weight.dtype)
+            v = torch.einsum("...hc,hvc->...hv", o_latent, self.w_uv)
+        else:
+            # The outputs are sums of cache entries T c: apply W_UV T^-1.
+            v = torch.einsum("...hc,hvc->...hv", o_latent.to(self._w_uv_basis.dtype), self._w_uv_basis)
+            v = v.to(self.o_proj.weight.dtype)
         return self.o_proj(v.reshape(*v.shape[:-2], self.num_heads * self.d_v))
 
     # ------------------------------------------------------------------

@@ -36,6 +36,12 @@ Codecs implemented here
     3 mantissa bits).  SnapMLA uses this for the content path and keeps the
     RoPE path in bfloat16.
 
+``InBasis(codec, B)``
+    Any of the above applied in another basis: ``x^ = B^-1 codec(B x)``.  It is
+    how a codec that is defined on the latents of the reference model is
+    evaluated on a model that caches transformed latents
+    (:mod:`mlakv.model.basis`), and the other way round.
+
 All quantisers work on float32 copies of the input (float64 in the unit tests)
 and round the stored scales to the precision they are stored in, so that the
 simulated values equal what a kernel reading the stored fields reconstructs.
@@ -302,6 +308,42 @@ class FP8E4M3(Codec):
 # ----------------------------------------------------------------------
 # Registry
 # ----------------------------------------------------------------------
+@dataclass(frozen=True)
+class InBasis(Codec):
+    """``inner`` applied in another basis: the reader sees ``B^-1 inner(B x)``.
+
+    Use :meth:`applying` to simulate, on a model in the reference basis, a
+    cache that stores ``T c`` (``B = T``), and :meth:`undoing` to apply a
+    codec that is defined on the reference latents to a model whose cache
+    entries are ``T c`` (``B = T^-1``).  Byte accounting is that of ``inner``:
+    a basis is part of the model, not of a cached token.
+    """
+
+    name: str = "basis"
+    bits: int = 8
+    inner: Codec | None = None
+    forward: torch.Tensor | None = None  # B     [D, D]
+    inverse: torch.Tensor | None = None  # B^-1  [D, D]
+
+    @classmethod
+    def applying(cls, inner: Codec, t: torch.Tensor, t_inv: torch.Tensor) -> Codec:
+        return cls(inner.name, inner.bits, inner, t, t_inv)
+
+    @classmethod
+    def undoing(cls, inner: Codec, t: torch.Tensor, t_inv: torch.Tensor) -> Codec:
+        return cls(inner.name, inner.bits, inner, t_inv, t)
+
+    def qdq(self, x: torch.Tensor) -> torch.Tensor:
+        if isinstance(self.inner, Exact):
+            return x
+        w = _work(x)
+        y = w @ self.forward.to(w.device, w.dtype).T
+        return (self.inner.qdq(y).to(w.dtype) @ self.inverse.to(w.device, w.dtype).T).to(x.dtype)
+
+    def metadata_bytes(self, dim: int) -> int:
+        return self.inner.metadata_bytes(dim)
+
+
 BF16 = Exact()
 I8 = NestedInt("i8", 8)
 I4 = NestedInt("i4", 4)

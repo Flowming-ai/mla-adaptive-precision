@@ -43,7 +43,6 @@ Example::
 from __future__ import annotations
 
 import argparse
-import math
 import time
 import traceback
 from dataclasses import dataclass
@@ -52,7 +51,8 @@ import torch
 
 from mlakv.data.text import token_windows, tokenized_articles
 from mlakv.eval.ppl import compare, window_losses
-from mlakv.quant.codecs import AffineInt, Codec, NestedInt, _grouped, _round_to, _work
+from mlakv.model.basis import hadamard_rotation
+from mlakv.quant.codecs import AffineInt, Codec, InBasis, NestedInt, _grouped, _round_to, _work
 from mlakv.quant.readspec import StaticReadSpec
 from mlakv.utils.run import RESULTS, load_model, model_tag, write_rows
 
@@ -91,45 +91,6 @@ class NestedTread(Codec):
 
     def metadata_bytes(self, dim: int) -> int:
         return (dim // self._group(dim)) * 2  # one float16 scale per group
-
-
-@dataclass(frozen=True)
-class InBasis(Codec):
-    """Quantise ``T x`` with ``inner`` and return ``T^-1`` of the result.
-
-    This is what a cache that stores ``T c`` and reads it through weights with
-    ``T^-1`` folded in computes, expressed in the original basis.
-    """
-
-    name: str = "basis"
-    bits: int = 8
-    inner: Codec = None
-    forward: torch.Tensor = None  # T      [D, D]
-    inverse: torch.Tensor = None  # T^-1   [D, D]
-
-    def qdq(self, x: torch.Tensor) -> torch.Tensor:
-        y = _work(x) @ self.forward.T
-        return (self.inner.qdq(y) @ self.inverse.T).to(x.dtype)
-
-    def metadata_bytes(self, dim: int) -> int:
-        return self.inner.metadata_bytes(dim)
-
-
-def hadamard(n: int, seed: int, device) -> torch.Tensor:
-    """Randomised Hadamard rotation ``H diag(signs) / sqrt(n)`` (orthogonal).
-
-    For a width that is not a power of two the rotation is the orthogonal factor
-    of a Gaussian matrix instead.
-    """
-    g = torch.Generator().manual_seed(seed)
-    if n & (n - 1):
-        q, _ = torch.linalg.qr(torch.randn(n, n, generator=g, dtype=torch.float64))
-        return q.float().to(device)
-    h = torch.ones(1, 1, dtype=torch.float64)
-    while h.shape[0] < n:
-        h = torch.cat([torch.cat([h, h], 1), torch.cat([h, -h], 1)], 0)
-    signs = torch.randint(0, 2, (n,), generator=g, dtype=torch.float64) * 2 - 1
-    return (h * signs / math.sqrt(n)).float().to(device)
 
 
 def base_codec(rule: str, bits: int, group: int) -> Codec:
@@ -232,7 +193,7 @@ def main() -> None:
     ap.add_argument("--tag", default="")
     args = ap.parse_args()
 
-    model, tokenizer = load_model(args.model)
+    model, tokenizer = load_model(args.model, basis=False)  # the study compares bases itself
     cfg = model.config
     L, d_c, d_r = cfg.num_hidden_layers, cfg.kv_lora_rank, cfg.qk_rope_head_dim
     tag = f"{model_tag(args.model)}{args.tag}"
@@ -256,7 +217,7 @@ def main() -> None:
         c, k_r = torch.cat(probe.c), torch.cat(probe.k_r)
         probe.c, probe.k_r = [], []
         channel = c.pow(2).mean(0).sqrt().clamp(min=1e-6)
-        rotation = hadamard(d_c, args.seed + layer, c.device)
+        rotation = hadamard_rotation(d_c, args.seed + layer).float().to(c.device)
         half = d_r // 2
         plane = ((k_r[:, :half].pow(2) + k_r[:, half:].pow(2)).mean(0) / 2).sqrt().clamp(min=1e-6)
         rms.append(channel)

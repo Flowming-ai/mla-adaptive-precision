@@ -29,6 +29,7 @@ written for this project. Files copied from elsewhere are only in
 | `model/layers.py` | `RMSNorm`, `MLP`, `MoE` (router, stacked experts, grouped and dense execution). |
 | `model/mla.py` | `MLAAttention`: projections, absorbed queries, output map, the decompressed oracle path; `latent_attention`, the PyTorch definition of a latent-cache read. |
 | `model/transformer.py` | `MLATransformer`: teacher-forced forward (exact or with per-layer read specifications), incremental `step` against a cache backend; the `LatentCacheBackend` interface. |
+| `model/basis.py` | Change of basis of the cache entries, folded into the model: randomised Hadamard rotation or channel equalisation of the content latent (`T c` cached, `T^-1` folded into `W_UK` and `W_UV`), plane-wise scaling of the RoPE key; fitting, file format. |
 | `model/loader.py` | Loads released checkpoints (reference parameter names) into our modules; saves checkpoints. `map_reference_name` is the single place where reference names are translated. |
 | `model/train.py` | Training forward with gradients, used for the small model; loss and backward pass with a chunked output layer (the vocabulary has 100,000 entries). |
 
@@ -109,6 +110,7 @@ written for this project. Files copied from elsewhere are only in
 | `check_checkpoint.py` | Compares the tensor names and shapes of a downloaded checkpoint with the model definition from the safetensors headers alone (no weights are loaded, no GPU). |
 | `prepare_data.py` | Downloads WikiText-103 and LongBench and writes the tokenised WikiText splits to `data/cache/`, so that the experiments run without network access. |
 | `train_small.py` | Trains the small MLA model on WikiText-103. |
+| `fit_basis.py` | Builds the latent basis of a checkpoint and stores it next to the weights (`latent_basis.pt`); every experiment that loads the checkpoint then uses it. |
 | `slurm/common.sh` | Shared part of the pipelines: environment, `stage` (own log, exit code recorded, marker when finished, lock while it runs), `need` (skip a stage whose input is missing), `after` (skip a stage until another stage has finished), `finish` (summary, optional further pass over unfinished stages); `ONLY` and `FORCE` select and repeat single stages. |
 | `slurm/main.sh` | Main pipeline on DeepSeek-V2-Lite: tests, reference check, calibration, static quality, serving under four budget traces. |
 | `slurm/side.sh` | Second pipeline: kernel and conversion benchmarks, full decode step, LongBench with the chat model, training and evaluation of the small model. |
@@ -131,6 +133,7 @@ written for this project. Files copied from elsewhere are only in
 | `test_generate.py` | Greedy generation through exact and quantised caches. |
 | `test_longbench_metrics.py` | LongBench metrics and prompt construction. |
 | `test_training_forward.py` | Training forward equals inference; checkpoint round trip. |
+| `test_basis.py` | The model computes the same function in any latent basis; the cache holds the transformed entries; baseline codecs applied in the reference basis; basis file round trip. |
 
 ## `third_party/`
 

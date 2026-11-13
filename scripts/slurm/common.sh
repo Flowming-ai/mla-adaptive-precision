@@ -10,7 +10,10 @@
 # and is not run again: a job that is resubmitted after a time limit or a node
 # failure continues where the previous one stopped.  To repeat a stage, remove
 # its marker; FORCE=1 ignores all markers.  ONLY="a b" restricts a run to the
-# named stages, so FORCE=1 ONLY="a" repeats stage a and nothing else.
+# named stages, so FORCE=1 ONLY="a" repeats stage a and nothing else.  A
+# pipeline script sets GENERATION when its stages no longer mean what they
+# meant (a new version of the method): the markers of earlier generations are
+# then ignored.
 #
 # Two jobs may work on the same pipeline at the same time, for example a
 # second job submitted as a continuation of the first.  A stage is locked while
@@ -31,7 +34,7 @@ export HF_HOME=$ROOT/cache/hf HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1
 export TOKENIZERS_PARALLELISM=false PYTHONUNBUFFERED=1
 PY=.venv/bin/python
 LOG=$ROOT/logs/${SLURM_JOB_NAME:-local}_${SLURM_JOB_ID:-0}
-DONE=$ROOT/done/$PIPELINE
+DONE=$ROOT/done/$PIPELINE${GENERATION:+.$GENERATION}
 mkdir -p "$LOG" "$DONE"
 FAILED=""   # stages that ran and ended with a non-zero exit code
 SKIPPED=""  # stages whose inputs were missing

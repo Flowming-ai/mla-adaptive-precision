@@ -16,13 +16,17 @@ ours            float32   decompressed  our loader and our layers reproduce the
                                         reference operation by operation
 ours            float32   latent        the absorbed form (the path every
                                         experiment uses) is the same function
-ours            bfloat16  latent        the configuration all experiments run in
+ours            bfloat16  latent        our model in the reference basis
+ours            bfloat16  latent+basis  the configuration the experiments run in,
+                                        if the checkpoint has a latent basis
+                                        (``latent_basis.pt``): same function,
+                                        cache entries in another basis
 reference       bfloat16  decompressed  the released model as it is normally run;
                                         the size of a bfloat16 rounding effect
 ==============  ========  ============  =========================================
 
-The last two rows belong together: bfloat16 arithmetic moves the logits of
-either implementation away from the float32 result, and our bfloat16 run
+The bfloat16 rows belong together: bfloat16 arithmetic moves the logits of
+either implementation away from the float32 result, and our bfloat16 runs
 should be no further from it than the reference's own bfloat16 run.
 
 Two models never exist at the same time (63 GB each in float32 for
@@ -53,6 +57,7 @@ import torch.nn.functional as F
 
 from mlakv.config import MLAConfig
 from mlakv.data.text import TextTokenizer, token_windows, tokenized_articles
+from mlakv.model.basis import load_basis
 from mlakv.model.loader import load_checkpoint
 from mlakv.utils.reference import load_reference_checkpoint, reference_logits
 from mlakv.utils.run import RESULTS, model_tag, write_rows
@@ -173,6 +178,10 @@ def main() -> None:
         for path in paths:
             report("ours", dtype, "decompressed" if path == "reference" else path,
                    collect(ours, windows, args.device, attn=path))
+        stored = load_basis(args.model)
+        if stored is not None:
+            ours.set_latent_basis(*stored)
+            report("ours", dtype, "latent+basis", collect(ours, windows, args.device, attn="latent"))
         ours = None
         release(args.device)
     write_rows(RESULTS / f"reference_check_{model_tag(args.model)}.csv", rows, vars(args))

@@ -36,6 +36,7 @@ def main() -> None:
     ap.add_argument("--z", type=float, default=2.0, help="confidence multiplier for the allocators")
     ap.add_argument("--additivity-plans", type=int, default=24)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--tag", default="", help="appended to the names of the output files")
     args = ap.parse_args()
 
     model, tokenizer = load_model(args.model)
@@ -51,8 +52,9 @@ def main() -> None:
 
     table = measure_sensitivity(model, calib, geometry, progress=True, **kw)
     table.meta.update({"model": args.model, "windows": args.windows, "length": args.length,
-                       "split": "wikitext-103 train", "seed": args.seed})
-    tag = f"{model_tag(args.model)}_g{geometry.content_group}"
+                       "split": "wikitext-103 train", "seed": args.seed,
+                       "latent_basis": model.latent_basis_meta})
+    tag = f"{model_tag(args.model)}_g{geometry.content_group}{args.tag}"
     table.save(RESULTS / f"sensitivity_{tag}.json")
 
     # Ladder and its predicted profile.

@@ -21,7 +21,14 @@ from mlakv.data.text import token_windows, tokenized_articles
 from mlakv.eval.configs import build_configs
 from mlakv.eval.ppl import compare, window_losses
 from mlakv.policy.plan import SensitivityTable
-from mlakv.utils.run import RESULTS, geometry_of, load_model, model_tag, write_rows
+from mlakv.utils.run import (
+    RESULTS,
+    check_same_basis,
+    geometry_of,
+    load_model,
+    model_tag,
+    write_rows,
+)
 
 
 def main() -> None:
@@ -45,9 +52,10 @@ def main() -> None:
     cfg = model.config
     geometry = geometry_of(cfg, args.content_group)
     table = SensitivityTable.load(args.sensitivity) if args.sensitivity else None
+    check_same_basis(table, model)
     configs = build_configs(cfg.num_hidden_layers, geometry, table, recent_pages=args.recent_pages,
                             sink_pages=args.sink_pages, page_size=args.page_size,
-                            names=args.configs, z=args.z)
+                            names=args.configs, z=args.z, bases=model.latent_basis)
     docs = tokenized_articles(tokenizer, args.split)
     windows = token_windows(docs, args.length, args.windows, cfg.bos_token_id)
     skip = (args.recent_pages + 1) * args.page_size

@@ -63,6 +63,7 @@ from mlakv.serve.metrics import summarize
 from mlakv.serve.workload import BudgetTrace, make_requests, poisson_arrivals
 from mlakv.utils.run import (
     RESULTS,
+    check_same_basis,
     documents_for,
     geometry_of,
     load_model,
@@ -198,6 +199,12 @@ def main() -> None:
     cfg = model.config
     geometry = geometry_of(cfg, args.content_group)
     table = SensitivityTable.load(args.sensitivity) if args.sensitivity else None
+    check_same_basis(table, model)
+    if state["settings"].get("latent_basis") != model.latent_basis_meta:
+        if state["tokens"]:
+            print("the saved runs used another latent basis: starting again", flush=True)
+        state = {"settings": settings, "service": None, "rows": {}, "timeline": {}, "tokens": {}}
+    state["settings"]["latent_basis"] = model.latent_basis_meta
     docs = documents_for(model, tokenizer, "test")
     stream = [torch.cat(docs)]  # one long token stream; requests are windows of it
 
