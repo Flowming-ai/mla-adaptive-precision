@@ -33,8 +33,8 @@ measured level divided by ``L``, and a layer departs from that mean only as far
 as the data show that layers differ (the factor of a random-effects model,
 ``tau^2 / (tau^2 + s_l^2)`` with the between-layer variance ``tau^2`` and the
 error variance ``s_l^2`` of the entry).  A group in which no difference between
-layers is detectable becomes flat, and the ladder then lowers its layers in
-their natural order; a group with real differences keeps them.  A layer that
+layers is established (Cochran's test) becomes flat, and the ladder then lowers
+its layers in their natural order; a group with real differences keeps them.  A layer that
 stands clearly apart from its group (one layer of the small model costs sixty
 times the group's typical value) is not part of the fit and stays what it was
 measured to be.
@@ -60,6 +60,7 @@ from __future__ import annotations
 
 import json
 import math
+import statistics
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -193,7 +194,7 @@ class SensitivityTable:
         return SensitivityTable(self.num_layers, dict(self.delta), dict(self.stderr), dict(self.meta),
                                 dict(self.level), dict(self.level_stderr))
 
-    def pooled(self) -> SensitivityTable:
+    def pooled(self, significance: float | None = 0.01) -> SensitivityTable:
         """The estimates the allocators use (see the module docstring).
 
         For every path and width, with the measured entries ``x_l`` and their
@@ -201,8 +202,12 @@ class SensitivityTable:
 
         1. fit the random-effects model ``x_l = mu + u_l + e_l`` with
            ``Var u_l = tau^2`` and ``Var e_l = s_l^2`` (:func:`random_effects`).
-           Entries further than ``LIMIT`` standard deviations
-           ``sqrt(s_l^2 + tau^2)`` from ``mu`` are set apart and the model is
+           ``tau^2`` is taken as zero unless the layers differ significantly
+           (Cochran's test at the level ``significance``; ``None`` switches the
+           test off): a group whose differences are not established is pooled
+           completely.
+           Entries more than ``LIMIT`` standard deviations
+           ``sqrt(s_l^2 + tau^2)`` above ``mu`` are set apart and the model is
            fitted again without them, until none is left: the normal model has
            no place for a single layer far from all others, and with it such a
            layer would either be pulled into the group or, if it was measured
@@ -233,9 +238,11 @@ class SensitivityTable:
                 apart: set[int] = set()  # layers that are not described by the group
                 while True:
                     inside = [i for i in range(L) if i not in apart]
-                    mu, tau2 = random_effects([x[i] for i in inside], [var[i] for i in inside])
+                    mu, tau2 = random_effects([x[i] for i in inside], [var[i] for i in inside], significance)
+                    # Only above the mean: a layer cannot cost less than nothing, and an
+                    # entry far below its group is an error of measurement to be pooled.
                     far = {i for i in inside
-                           if var[i] > 0.0 and abs(x[i] - mu) > LIMIT * math.sqrt(var[i] + tau2)}
+                           if var[i] > 0.0 and x[i] - mu > LIMIT * math.sqrt(var[i] + tau2)}
                     if not far or len(apart) + len(far) > L // 2:  # (a "group" must stay a majority)
                         break
                     apart |= far
@@ -252,6 +259,7 @@ class SensitivityTable:
                                            "sum_of_entries": sum(x), "apart": sorted(apart)}
         out = out.monotone()
         out.meta["estimator"] = "pooled"
+        out.meta["significance"] = significance
         out.meta["groups"] = groups
         return out
 
@@ -316,7 +324,7 @@ class SensitivityTable:
         return table
 
 
-def random_effects(x: Sequence[float], var: Sequence[float]) -> tuple[float, float]:
+def random_effects(x: Sequence[float], var: Sequence[float], level: float | None = None) -> tuple[float, float]:
     """Mean ``mu`` and between-item variance ``tau^2`` of noisy measurements.
 
     Model: ``x_i = mu + u_i + e_i`` with ``Var u_i = tau^2`` (real differences
@@ -326,6 +334,12 @@ def random_effects(x: Sequence[float], var: Sequence[float]) -> tuple[float, flo
     ``Q = sum w_i (x_i - m)^2`` has the expectation ``n - 1`` when the items do
     not differ, and ``tau^2 = max(0, (Q - (n - 1)) / (sum w - sum w^2 / sum w))``.
     ``mu`` is the mean with the weights ``1 / (var_i + tau^2)``.
+
+    With ``level`` (a significance level, e.g. 0.01) the items are first tested
+    for any difference at all: under "no difference" ``Q`` is chi-square
+    distributed with ``n - 1`` degrees of freedom (Cochran's test), and unless
+    ``Q`` exceeds the upper ``level`` quantile, ``tau^2`` is zero.  The moment
+    estimate alone is positive in almost half of all groups of identical items.
 
     Items without error information (``var_i == 0``) make the model
     meaningless; then the plain mean and the plain variance are returned.
@@ -339,15 +353,29 @@ def random_effects(x: Sequence[float], var: Sequence[float]) -> tuple[float, flo
     m = sum(wi * xi for wi, xi in zip(w, x)) / sw
     q = sum(wi * (xi - m) ** 2 for wi, xi in zip(w, x))
     tau2 = max(0.0, (q - (n - 1)) / (sw - sum(wi * wi for wi in w) / sw))
+    if level is not None and q <= chi_square_quantile(n - 1, level):
+        tau2 = 0.0
     w = [1.0 / (v + tau2) for v in var]
     return sum(wi * xi for wi, xi in zip(w, x)) / sum(w), tau2
+
+
+def chi_square_quantile(df: int, upper: float) -> float:
+    """The value a chi-square variable with ``df`` degrees of freedom exceeds with probability ``upper``.
+
+    Wilson-Hilferty approximation (the cube root of a chi-square variable is
+    nearly normal); within 0.3% of the exact quantile for ``df >= 5``.  The
+    normal quantile is computed from the standard library.
+    """
+    z = statistics.NormalDist().inv_cdf(1.0 - upper)
+    a = 2.0 / (9.0 * df)
+    return df * (1.0 - a + z * math.sqrt(a)) ** 3
 
 
 #: How the allocators turn a measured table into the numbers they optimise.
 ESTIMATORS = ("pooled", "ucb", "raw")
 
-#: Pooling sets an entry apart from its group when it is further than this many
-#: standard deviations (measurement error and spread of the group) from the mean.
+#: Pooling sets an entry apart from its group when it is more than this many
+#: standard deviations (measurement error and spread of the group) above the mean.
 LIMIT = 3.0
 
 

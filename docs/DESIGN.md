@@ -341,10 +341,76 @@ Triton 3.6 (same conclusions, latencies within 4 %).
 
 For every item (layer, path) and every reduced bit width, the loss increase on
 calibration text when *only that item* is degraded is measured directly
-(`measure_sensitivity`). Differences are paired per token, which makes small
-effects measurable; a degraded forward restarts at the affected layer, which
-halves the cost. The additive model "loss of a plan = sum of its items" is
-checked on mixed plans and on held-out windows (`check_additivity`).
+(`measure_sensitivity`). Differences are paired per token; a degraded forward
+restarts at the affected layer, which halves the cost. Three things make the
+table usable; each was added after a measurement showed that it was needed.
+
+**Null reads.** A degraded run is not compared with the plain exact run but
+with a run that takes the read path of a quantised cache with unchanged values
+(`quant/readspec.SAME`). The model computes in bfloat16: a read that changes no
+value but forms the attention sums in another order flips rounding decisions,
+and they propagate. With DeepSeek-V2-Lite the loss of 98% of the test tokens
+changes, by 0.03 nats on average and by up to 1.1 nats, although nothing was
+quantised; the mean over 187,000 tokens moves by -0.0003 +- 0.0001 nats (the
+`null-read` row of the static table, columns `changed`, `abs_dnll`,
+`max_abs_dnll`). Every comparison with the plain run therefore contains the
+plain run's own realisation of that noise: all nearly lossless configurations
+of the static table come out "better than exact" (by 0.0001 to 0.0003 nats),
+and all entries of a sensitivity table measured against the plain run share
+one offset.
+Against the null read of the same layer, an entry and its reference are the
+same computation on different values, and each layer has a reference of its
+own. The `null-read` row also states the resolution of the static table:
+differences of about 0.0003 nats and below are not resolved.
+
+**Levels.** For every path and width the table also holds the loss increase of
+lowering *all* layers at once, against the null read of all layers. One such
+run carries the numerical noise once; the sum of `L` single-item entries
+carries it `L` times, and all entries of a layer share the noise of that
+layer's null run. For DeepSeek-V2-Lite (64 calibration windows) an entry has
+a standard error of 0.00012 to 0.00027 nats, the sum of a group's 27 entries
+therefore about 0.0007, and a level 0.00015 to 0.0005 (0.0015 for the RoPE key
+at 2 bits). The levels are -0.0003 / +0.0001 / +0.0075 nats for the content
+latent at 8 / 4 / 2 bits and 0.0000 / +0.0010 / +0.103 for the RoPE key. The
+sums of the entries agree with them within these errors except for the RoPE
+key at 2 bits, where lowering all layers together costs 1.4 times the sum of
+the single layers (0.103 against 0.076).
+
+**Pooled estimates** (`SensitivityTable.pooled`). Most entries are smaller
+than their own standard error. An allocator that reads such a table entry by
+entry prefers, of all layers, those whose errors happened to be negative: the
+smallest of `L` noisy numbers is too small on average (the winner's curse).
+MEASURED_CURSE The estimates the allocators use are therefore formed per group
+of entries (one path, one width, all layers):
+
+1. a random-effects model `x_l = mu + u_l + e_l` is fitted to the entries
+   `x_l` with their standard errors `s_l` (`Var e_l = s_l^2`); the
+   between-layer variance `tau^2 = Var u_l` is the moment estimate of
+   DerSimonian and Laird;
+2. every entry is shrunk towards the mean,
+   `mu + tau^2 / (tau^2 + s_l^2) (x_l - mu)`: a group in which the layers do
+   not differ detectably (`tau = 0`) becomes flat, a group with real
+   differences keeps them;
+3. an entry further than three standard deviations `sqrt(s_l^2 + tau^2)` from
+   the mean is set apart, kept as measured, and the model is fitted again
+   without it. (One layer of the small model costs sixty times the typical
+   value of its group. The normal model has no place for it and would pull it
+   into the group.)
+4. the group is moved so that its mean is the level divided by `L`;
+5. the estimates are made non-negative and non-decreasing as bits are removed.
+
+`results/estimates_<model>_g<G>.csv` lists every entry next to its estimate.
+The additive model "loss of a plan = sum of its items" is checked on mixed
+plans and on held-out windows (`check_additivity`), with the sum of the pooled
+estimates and, for comparison, the sum of the raw entries. For
+DeepSeek-V2-Lite and the eleven plans the allocators chose at compression
+ratios from 1.4 to 7.6, the pooled prediction misses the loss measured on
+held-out windows by 0.0005 nats on average; the raw sum misses it by 0.0039 and
+is negative for six of the plans, the selection effect in its plainest form.
+For 24 random plans, in which a quarter of the layers store 2-bit RoPE keys,
+the pooled estimates predict a fifth too much (median measured / predicted
+0.80: they are fixed to the level, i.e. to all layers at once), the raw sums an
+eighth too little (1.14).
 
 ### 6.2 Static allocation (baseline)
 
@@ -352,13 +418,10 @@ checked on mixed plans and on held-out windows (`check_additivity`).
 programming: the best plan for a fixed bytes-per-token budget under the
 additive model. This is the strongest form of "static sensitivity allocation".
 
-Both allocators (this one and the ladder below) read the *conservative* table
-`max(delta, 0) + z * stderr` with `z = 2`, made monotone in the bit width
-(`SensitivityTable.conservative`). Many measured increases are smaller than
-their standard error; taken at face value, a noisy negative value would make
-an allocator believe that lowering a layer improves the model. With the upper
-confidence bound an item is only demoted early if the measurement shows that it
-is cheap.
+Both allocators (this one and the ladder below) read the pooled estimates.
+`estimator="ucb"` selects the earlier rule instead, every entry on its own with
+two standard errors added (`SensitivityTable.conservative`); the
+`nopool-ladder@...` rows of the static table are built with it.
 
 ### 6.3 The demotion ladder (ours)
 
@@ -369,7 +432,9 @@ orders all single demotion steps by loss increase per byte saved (on the lower
 convex hull of every item's size/loss curve). The plans along the ladder are
 nested by construction, and on convex curves they coincide with the static
 optima (tested). The two paths enter as separate items, which is how the RoPE
-key gets its own budget.
+key gets its own budget. Steps of equal cost per byte keep the order of the
+layers, so a group that the estimator has made flat is lowered from the first
+layer to the last, exactly as the ladder without sensitivities does it.
 
 ### 6.4 The controller
 

@@ -31,9 +31,12 @@ What is implemented:
   (de-quantisation in registers, scale folding, split-and-merge softmax) and
   convert pages. They run on any CUDA GPU.
 * **Calibration and allocation.** Measured loss increase per layer, cache path
-  and bit width; the exact static allocation for a byte budget; a nested
-  *demotion ladder* for online use in which the content latent and the RoPE key
-  have separate budgets.
+  and bit width, taken against a *null read* that carries the numerical noise
+  of the bfloat16 model without quantising anything, and pooled over the layers
+  where the layers do not differ detectably (a table of noisy entries read one
+  by one produces worse plans than no table). The exact static allocation for a
+  byte budget; a nested *demotion ladder* for online use in which the content
+  latent and the RoPE key have separate budgets.
 * **An online controller and a serving engine** with admission, pre-emption and
   a measured clock, to compare precision policies under a fluctuating budget by
   tail latency and next-token loss.
@@ -52,7 +55,7 @@ changed, `docs/FILES.md` describes every file.
 git clone https://github.com/Flowming-ai/mla-adaptive-precision.git
 cd mla-adaptive-precision
 uv sync
-make test          # 143 tests (GPU tests are skipped without CUDA)
+make test          # 150 tests (GPU tests are skipped without CUDA)
 ```
 
 Python 3.12, PyTorch 2.11 (CUDA 12.8 build), Triton 3.6; all versions are locked

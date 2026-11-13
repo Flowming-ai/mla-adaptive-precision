@@ -374,24 +374,44 @@ def fig_static_quality(model: str, group: int) -> bool:
     panel(ax, "a", "Fixed plans, WikiText-103 test")
 
     ax = axes[1]
-    table = pd.DataFrame(json.loads(sens_file.read_text())["rows"])
-    floor = 1e-5
-    for path, colour, name in (("c", BLUE, "content"), ("r", BLACK, "RoPE key")):
-        for bits, line, marker in ((4, "-", "o"), (2, (0, (3, 1.5)), "^")):
-            sub = table[(table.path == path) & (table.bits == bits)].sort_values("layer")
-            ax.plot(sub.layer, sub.delta.clip(lower=floor), color=colour, linestyle=line, marker=marker,
-                    markersize=2.6, label=f"{name}, {bits} bits")
-    ax.set_yscale("log")
-    low_bits = table[table.bits <= 4]
-    ax.set_ylim(floor * 0.6, max(low_bits.delta.max(), 1e-3) * 40)  # head room for the legend
-    layers = sorted(table.layer.unique())
+    est_file = RESULTS / f"estimates_{model}_g{group}.csv"
+    if est_file.exists():
+        # Measured entries (markers with their standard errors) and the pooled
+        # estimates the allocators use (lines), for three groups of entries.
+        est = pd.read_csv(est_file)
+        series = (("c", 4, GREY, "s", "content, 4 bits"), ("c", 2, BLUE, "o", "content, 2 bits"),
+                  ("r", 2, BLACK, "^", "RoPE key, 2 bits"))
+        for path, bits, colour, marker, name in series:
+            sub = est[(est.path == path) & (est.bits == bits)].sort_values("layer")
+            ax.errorbar(sub.layer, sub.measured, yerr=sub.stderr, color=colour, marker=marker, linestyle="none",
+                        markersize=2.4, markerfacecolor="white", markeredgewidth=0.6, elinewidth=0.5, capsize=0)
+            ax.plot(sub.layer, sub.estimate, color=colour, linewidth=1.1, label=name)
+        shown = est[est.bits <= 4]
+        ax.set_yscale("symlog", linthresh=1e-4, linscale=0.7)
+        ax.set_ylim(min(-2e-4, 1.5 * shown.measured.min()), max(shown.measured.max(), 1e-3) * 30)
+        ax.axhline(0.0, color=BLACK, linewidth=0.5)
+        layers = sorted(est.layer.unique())
+        title = "Entries (markers) and pooled estimates (lines)"
+    else:
+        table = pd.DataFrame(json.loads(sens_file.read_text())["rows"])
+        floor = 1e-5
+        for path, colour, name in (("c", BLUE, "content"), ("r", BLACK, "RoPE key")):
+            for bits, line, marker in ((4, "-", "o"), (2, (0, (3, 1.5)), "^")):
+                sub = table[(table.path == path) & (table.bits == bits)].sort_values("layer")
+                ax.plot(sub.layer, sub.delta.clip(lower=floor), color=colour, linestyle=line, marker=marker,
+                        markersize=2.6, label=f"{name}, {bits} bits")
+        ax.set_yscale("log")
+        low_bits = table[table.bits <= 4]
+        ax.set_ylim(floor * 0.6, max(low_bits.delta.max(), 1e-3) * 40)  # head room for the legend
+        layers = sorted(table.layer.unique())
+        title = "Sensitivity by layer and path"
     ax.set_xticks(layers[:: max(1, len(layers) // 9)])
     ax.set_xlabel("layer")
     ax.set_ylabel("loss increase when only this\nlayer and path are lowered")
     ax.grid(True, which="major")
     ax.legend(loc="upper center", ncol=2, handlelength=2.0, labelspacing=0.25, columnspacing=1.0,
               borderaxespad=0.2)
-    panel(ax, "b", "Sensitivity by layer and path")
+    panel(ax, "b", title)
     save(fig, f"static_quality_{model}_g{group}")
     return True
 
