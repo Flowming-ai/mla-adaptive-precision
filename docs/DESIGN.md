@@ -380,18 +380,26 @@ the single layers (0.103 against 0.076).
 than their own standard error. An allocator that reads such a table entry by
 entry prefers, of all layers, those whose errors happened to be negative: the
 smallest of `L` noisy numbers is too small on average (the winner's curse).
-MEASURED_CURSE The estimates the allocators use are therefore formed per group
-of entries (one path, one width, all layers):
+For DeepSeek-V2-Lite 115 of the 162 entries are smaller than two of their
+standard errors (113 of the 135 that are not 2-bit RoPE entries), and a ladder
+built entry by entry, with two standard errors added to each (`nopool-ladder`
+rows of the static table), is worse than the ladder that ignores the table at
+four of five budgets, by 0.0012 to 0.0020 nats: more than the whole cost of
+storing everything at 4 bits (0.0017). The estimates the allocators use are
+therefore formed per group of entries (one path, one width, all layers):
 
 1. a random-effects model `x_l = mu + u_l + e_l` is fitted to the entries
    `x_l` with their standard errors `s_l` (`Var e_l = s_l^2`); the
    between-layer variance `tau^2 = Var u_l` is the moment estimate of
-   DerSimonian and Laird;
+   DerSimonian and Laird, and it is taken as zero unless the layers differ
+   significantly (Cochran's test at the 1% level). The moment estimate alone
+   is positive in almost half of all groups of identical layers, and what it
+   lets through is noise again;
 2. every entry is shrunk towards the mean,
    `mu + tau^2 / (tau^2 + s_l^2) (x_l - mu)`: a group in which the layers do
    not differ detectably (`tau = 0`) becomes flat, a group with real
    differences keeps them;
-3. an entry further than three standard deviations `sqrt(s_l^2 + tau^2)` from
+3. an entry more than three standard deviations `sqrt(s_l^2 + tau^2)` above
    the mean is set apart, kept as measured, and the model is fitted again
    without it. (One layer of the small model costs sixty times the typical
    value of its group. The normal model has no place for it and would pull it
@@ -411,6 +419,33 @@ For 24 random plans, in which a quarter of the layers store 2-bit RoPE keys,
 the pooled estimates predict a fifth too much (median measured / predicted
 0.80: they are fixed to the level, i.e. to all layers at once), the raw sums an
 eighth too little (1.14).
+
+How the estimates are formed was decided on the same held-out windows, not on
+the test split (`experiments/estimator_check.py`, `results/estimator_check_*.csv`):
+the ladders of four readings of the table are cut at twelve budgets and the
+plans are measured. For DeepSeek-V2-Lite, in nats per token (standard errors
+0.00015 to 0.0005):
+
+| Cache size | pooled | pooled, no test | entry by entry | table ignored |
+|---|---|---|---|---|
+| 50% (8 / 8 bits) | 0.0000 | +0.0004 | +0.0010 | 0.0000 |
+| 28% (4 / 8) | +0.0004 | +0.0008 | +0.0016 | +0.0004 |
+| 25% (4 / 4) | +0.0010 | +0.0014 | +0.0024 | +0.0016 |
+| 22% | +0.0022 | +0.0020 | +0.0031 | +0.0031 |
+| 19% | +0.0028 | +0.0031 | +0.0039 | +0.0054 |
+| 17% (2 / 8) | +0.0041 | +0.0036 | +0.0054 | +0.0066 |
+| 16% | +0.0057 | +0.0052 | +0.0066 | +0.0079 |
+| 14% (2 / 4) | +0.0085 | +0.0085 | +0.0088 | +0.0085 |
+
+The pooled estimates are the best reading, or within one standard error of the
+best, at 10 of the 12 budgets. Down to the size of the 4 / 8 plan they give
+the same plans as the ladder that ignores the table (no layer differences are
+established there, so there is nothing to follow); between 25% and 16% they
+lower its loss by 28 to 49%. Reading the table entry by entry is worse than
+ignoring it at 7 of 11 budgets. Without Cochran's test the estimates are
+slightly better at three tight budgets (by about one standard error) and
+worse at the six wide ones (by about two); the version with the test was
+adopted because it cannot do worse than the ladder that ignores the table.
 
 ### 6.2 Static allocation (baseline)
 
