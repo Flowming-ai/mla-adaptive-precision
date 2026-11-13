@@ -1,5 +1,10 @@
 # Shared set-up of the cluster pipelines (sourced, not executed).
 #
+# A pipeline script keeps its stage list inside a function and ends with
+# `pipeline; exit`.  Bash reads a script while it runs it; without this, a
+# pipeline whose file is replaced while a job runs (a synchronisation of the
+# repository is enough) stops at the next stage boundary, with exit status 0.
+#
 # A pipeline is a list of *stages*.  Every stage runs in its own process with
 # its own log file and its exit code is recorded; a failing stage does not stop
 # the stages after it, because most of them are independent and the queue of

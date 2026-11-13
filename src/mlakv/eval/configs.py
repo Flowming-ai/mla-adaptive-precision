@@ -62,7 +62,7 @@ from mlakv.policy.plan import (
 from mlakv.quant.codecs import BF16, FP8, AffineInt, Codec, InBasis
 from mlakv.quant.readspec import StaticReadSpec
 
-UNIFORM = [(8, 16), (8, 8), (4, 8), (4, 4), (2, 4), (2, 2)]
+UNIFORM = [(8, 16), (8, 8), (4, 8), (4, 4), (2, 8), (2, 4), (2, 2)]
 
 
 @dataclass
