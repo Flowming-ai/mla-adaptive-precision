@@ -150,7 +150,7 @@ def main() -> None:
     ap.add_argument("--requests", type=int, default=120)
     ap.add_argument("--rate", type=float, default=0.0,
                     help="mean arrivals per second; 0 = derive from the measured service time and --load")
-    ap.add_argument("--load", type=float, default=0.8,
+    ap.add_argument("--load", type=float, default=0.6,
                     help="offered load relative to the capacity of the unconstrained exact cache")
     ap.add_argument("--prompt-lengths", type=int, nargs="+", default=[2048, 4096, 8192])
     ap.add_argument("--output-length", type=int, default=128)
