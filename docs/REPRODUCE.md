@@ -80,6 +80,7 @@ the top of each script describes its output columns and options.
 | Cost of in-place demotion | `make conversion` | `conversion_cost_<gpu>.csv` |
 | Full decode step | `experiments/e2e_decode.py --model models/DeepSeek-V2-Lite` | `e2e_decode_<model>_<gpu>.csv` |
 | Calibration (training split) | `make calibrate` | `sensitivity_*.json`, `ladder_*.csv`, `additivity_*.csv` |
+| Design study of the storage format | `experiments/codec_study.py --model models/DeepSeek-V2-Lite` | `codec_study_<model>.csv`, `..._latents.csv` |
 | Perplexity of fixed configurations (test split) | `make static` | `static_quality_*.csv` |
 | LongBench-E by length bucket | `experiments/longbench_eval.py --model models/DeepSeek-V2-Lite-Chat` | `longbench_*.csv`, `*_preds.jsonl` |
 | Serving under a changing budget | `make serving` | `serving_*.csv`, `*_timeline.csv`, `*_tokens.pt` |
