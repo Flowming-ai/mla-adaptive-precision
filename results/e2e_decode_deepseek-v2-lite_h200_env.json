@@ -1,0 +1,49 @@
+{
+  "python": "3.12.15",
+  "platform": "Linux-5.14.0-570.55.1.el9_6.x86_64-x86_64-with-glibc2.34",
+  "cpu": "INTEL(R) XEON(R) PLATINUM 8562Y+",
+  "torch": "2.11.0+cu128",
+  "cuda_runtime": "12.8",
+  "triton": "3.6.0",
+  "git_commit": "fdbe30abeefc6a16a0c4aa97564076b7c70a3410",
+  "git_dirty": false,
+  "gpu": "NVIDIA H200",
+  "gpu_memory_gib": 139.8,
+  "gpu_compute_capability": "9.0",
+  "gpu_sm_count": 132,
+  "nvidia_driver": [
+    "580.95.05"
+  ],
+  "latent_basis": {
+    "content": "hadamard",
+    "rope": "hadamard",
+    "seed": 0,
+    "windows": 0,
+    "tokens": 0
+  },
+  "codes": "rise",
+  "meta": {
+    "model": "models/DeepSeek-V2-Lite",
+    "contexts": [
+      1024,
+      4096,
+      8192,
+      16384,
+      32768
+    ],
+    "batches": [
+      1,
+      8,
+      16
+    ],
+    "content_group": 0,
+    "recent_pages": 2,
+    "page_size": 64,
+    "split_pages": 8,
+    "steps": 60,
+    "warmup": 8,
+    "max_cache_gib": null,
+    "trace_batch": 8,
+    "trace_context": 8192
+  }
+}

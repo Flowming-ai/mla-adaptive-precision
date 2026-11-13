@@ -1,0 +1,24 @@
+{
+  "python": "3.12.15",
+  "platform": "Linux-5.14.0-570.55.1.el9_6.x86_64-x86_64-with-glibc2.34",
+  "cpu": "INTEL(R) XEON(R) PLATINUM 8562Y+",
+  "torch": "2.11.0+cu128",
+  "cuda_runtime": "12.8",
+  "triton": "3.6.0",
+  "git_commit": "cab03f91a13120495dccbf6dc480d5490fd9954b",
+  "git_dirty": true,
+  "gpu": "NVIDIA H200",
+  "gpu_memory_gib": 139.8,
+  "gpu_compute_capability": "9.0",
+  "gpu_sm_count": 132,
+  "nvidia_driver": [
+    "580.95.05"
+  ],
+  "codes": "rise",
+  "meta": {
+    "model": "models/DeepSeek-V2-Lite",
+    "windows": 4,
+    "length": 1024,
+    "device": "cuda"
+  }
+}
