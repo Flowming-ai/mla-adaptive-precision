@@ -12,6 +12,7 @@ test-cpu:        ## CPU-only tests
 
 figures:         ## regenerate every figure and table from results/
 	$(PY) experiments/make_figures.py
+	$(PY) experiments/make_tables.py
 
 kernels:         ## read latency sweep on the current GPU (both scale granularities)
 	$(PY) experiments/kernel_latency.py --content-group 512 --tag _g512

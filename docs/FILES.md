@@ -15,7 +15,7 @@ written for this project. Files copied from elsewhere are only in
 | `docs/` | `DESIGN.md` (why it is built this way), `THIRD_PARTY.md` (external sources and what was changed), `NOVELTY.md` (comparison with the closest work), `REPRODUCE.md` (commands and hardware), `FILES.md` (this file), `zh/` (Chinese project notes). |
 | `results/` | Raw CSV files of every experiment, each with an `_env.json` describing hardware, library versions and the git commit. |
 | `figures/` | Figures generated from `results/` by `experiments/make_figures.py`. |
-| `paper/` | LaTeX source of the report in the course template (`main.tex`, `refs.bib`, `IEEEtran.cls`). |
+| `paper/` | LaTeX source of the report in the course template (`main.tex`, `refs.bib`, `IEEEtran.cls`); `tables/` is written by `experiments/make_tables.py`. |
 | `models/`, `data/` | Created by `scripts/download.py`, `scripts/prepare_data.py` and `scripts/train_small.py`; not part of the repository. |
 
 ## `src/mlakv/` - the package
@@ -103,6 +103,7 @@ written for this project. Files copied from elsewhere are only in
 | `longbench_eval.py` | `results/longbench_*.csv` and predictions; continues an interrupted run. |
 | `serving.py` | `results/serving_*.csv`, timelines and per-token data: the dynamic experiment; saves after every run and continues an interrupted experiment. |
 | `make_figures.py` | Every figure of the report from the files above; it draws the system overview (a schematic) and a figure for each result file it finds (kernel latency and conversion cost per GPU, static quality per model, serving per model and budget trace). |
+| `make_tables.py` | The tables of the report as LaTeX files in `paper/tables/` (fixed plans and baselines, serving policies, LongBench-E by length), from the same result files. |
 
 ## `scripts/`
 
