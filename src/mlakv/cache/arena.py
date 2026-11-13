@@ -247,6 +247,9 @@ class ArenaCache:
             self._active_version += 1
             self._active_slots_gpu = torch.tensor(slots, dtype=torch.int32, device=self.device)
 
+    def sequences(self) -> list[int]:
+        return list(self._slot_of)
+
     def length(self, seq_id: int) -> int:
         return self._slots[self._slot_of[seq_id]].length
 

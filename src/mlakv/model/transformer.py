@@ -151,6 +151,8 @@ class MLATransformer(nn.Module):
         moe_mode: str = "auto",
         query_block: int = 512,
         return_hidden: bool = False,
+        layer_inputs: list[torch.Tensor] | None = None,
+        resume: tuple[int, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Logits ``[B, T, vocab]`` for ``input_ids [B, T]`` (all sequences same length).
 
@@ -161,12 +163,25 @@ class MLATransformer(nn.Module):
             moe_mode: forwarded to :class:`~mlakv.model.layers.MoE`.
             query_block: query block size of :func:`latent_attention`.
             return_hidden: return the final normalised hidden states instead of logits.
+            layer_inputs: if a list is given, the residual stream entering every
+                layer is appended to it (``num_hidden_layers`` tensors).
+            resume: ``(layer, x)`` restarts the forward at ``layer`` from the
+                residual stream ``x`` recorded by an earlier call.  A read
+                specification that only changes layer ``l`` leaves the inputs
+                of layers ``0..l`` untouched, so the sensitivity calibration
+                recomputes only layers ``l..L-1``.
         """
         B, T = input_ids.shape
         positions = torch.arange(T, device=input_ids.device)
         pos_bt = positions.unsqueeze(0).expand(B, T)
-        x = self.embed_tokens(input_ids)
-        for i, layer in enumerate(self.layers):
+        if resume is None:
+            first, x = 0, self.embed_tokens(input_ids)
+        else:
+            first, x = resume
+        for i in range(first, len(self.layers)):
+            layer = self.layers[i]
+            if layer_inputs is not None:
+                layer_inputs.append(x)
             h = layer.input_layernorm(x)
             if attn == "reference":
                 a = layer.self_attn.forward_reference(h, pos_bt, self.rope)
