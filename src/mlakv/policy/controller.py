@@ -137,19 +137,19 @@ class PrecisionController:
                 self._aged[seq_id] = state
         if not todo or self.level == 0:
             return 0
-        freed = 0
+        pages = [(seq_id, p) for seq_id in todo for p in self._eligible(seq_id)]
+        if not pages:
+            return 0
+        # Layers that share a target precision on a path are converted together:
+        # at most six calls (two paths, three bit widths) however deep the
+        # model is.  The cache skips the pages that are already low enough.
+        groups: dict[tuple[str, int], list[int]] = {}
         for layer, path, bits in self.plan.items():
-            if bits == 16:
-                continue
-            pages = []
-            for seq_id in todo:
-                eligible = self._eligible(seq_id)
-                if len(eligible) == 0:
-                    continue
-                current = self.cache.page_bits(seq_id, layer, path)
-                pages.extend((seq_id, p) for p in eligible if current[p] > bits)
-            if pages:
-                freed += self.cache.demote(layer, path, pages, bits)
+            if bits != 16:
+                groups.setdefault((path, bits), []).append(layer)
+        freed = 0
+        for (path, bits), layers in groups.items():
+            freed += self.cache.demote_layers(layers, path, pages, bits)
         return freed
 
     def _apply_rung(self, step: Step) -> int:
