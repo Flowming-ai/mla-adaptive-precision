@@ -47,6 +47,7 @@ LOG=$ROOT/logs/${SLURM_JOB_NAME:-local}_${SLURM_JOB_ID:-0}
 DONE=$ROOT/done/$PIPELINE${GENERATION:+.$GENERATION}
 mkdir -p "$LOG" "$DONE"
 FAILED=""   # stages that ran and ended with a non-zero exit code
+PAUSED=""   # set when a stage was held back by PAUSE_<pipeline>: the job then waits for RETRY
 SKIPPED=""  # stages whose inputs were missing
 BUSY=""     # stages that another job is running
 JOB=${SLURM_JOB_ID:-$$}
@@ -71,6 +72,7 @@ stage() {  # stage <name> <command...>
     if [ -e "$ROOT/PAUSE_$PIPELINE" ] && [ ! -e "$DONE/$name" ]; then
         echo "=== PAUSED $name ($ROOT/PAUSE_$PIPELINE exists)"
         SKIPPED="$SKIPPED paused:$name"
+        PAUSED=1
         return 0
     fi
     if [ -z "$FORCE" ] && [ -e "$DONE/$name" ]; then
@@ -128,7 +130,7 @@ finish() {  # summary; another pass over the unfinished stages if one is request
         exit 0
     fi
     echo "=== failed:${FAILED:- none}; inputs missing:${SKIPPED:- none}; run by another job:${BUSY:- none}"
-    if [ -z "$FAILED" ] && [ -n "$BUSY" ]; then
+    if [ -z "$FAILED" ] && [ -n "$BUSY" ] && [ -z "$PAUSED" ]; then
         echo "=== another job is working on this pipeline; this one ends here"
         exit 0
     fi
