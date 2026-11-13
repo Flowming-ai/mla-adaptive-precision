@@ -9,7 +9,9 @@ is a combination of
 
 * a **rounding rule**: ``rise`` (mid-rise, no zero level; nested by bit shifts:
   256/16/4 levels), ``tread`` (mid-tread, symmetric with a zero level; nested by
-  integer division because 255 = 17 * 15 and 15 = 5 * 3: 255/15/3 levels) or
+  integer division because 255 = 17 * 15 and 15 = 5 * 3: 255/15/3 levels),
+  ``arise`` (mid-rise over the range ``[min, max]`` of the group instead of
+  ``[-max|x|, max|x|]``: nested like ``rise``, two stored numbers per group) or
   ``affine`` (QuantMLA's quantiser, not nested);
 * a **group size**: one range per token (512) or per 64 coordinates;
 * a **basis** in which the latent is quantised: as it is, with every channel
@@ -20,16 +22,21 @@ is a combination of
 
 Two things are measured:
 
-1. statistics of the latents on calibration text (training split) and the
-   relative quantisation error of every candidate, per layer
-   (``results/codec_study_<model>_latents.csv``);
+1. statistics of the latents on calibration text (training split) and, for
+   every candidate and layer, two properties of its quantisation error ``e``
+   (``results/codec_study_<model>_latents.csv``): the relative error
+   ``E|e|^2 / E|x|^2`` and the relative *bias* ``|E e|^2 / E|x|^2``, the part of
+   the error that is the same for every token.  The distinction matters
+   because an attention output is a weighted mean over tokens: an error with
+   zero mean averages out, a bias passes through unchanged;
 2. the loss increase of every candidate when all layers use it, on the test
    split, with the protected window of our cache
    (``results/codec_study_<model>.csv``).
 
 Candidates are named ``<rule><bits>.g<group>[.<basis>]`` for the content latent
 (the RoPE key is then stored with 8-bit codes, which are lossless) and
-``R:<rule><bits>[.eq]`` for the RoPE key (content latent then 8-bit).  The RoPE
+``R:<rule><bits>[.g<group>][.eq]`` for the RoPE key (content latent then 8-bit;
+the default group is the whole key).  The RoPE
 key cannot be rotated freely: it consists of ``d_r / 2`` planes that the
 position encoding turns by different angles, and only a scaling of whole planes
 commutes with that.  ``.eq`` divides every plane by its root-mean-square value,
@@ -93,9 +100,41 @@ class NestedTread(Codec):
         return (dim // self._group(dim)) * 2  # one float16 scale per group
 
 
+@dataclass(frozen=True)
+class NestedRange(Codec):
+    """Mid-rise codes over the range ``[min, max]`` of every group (float16 each).
+
+    ``u = clamp(floor((x - min) / (max - min) * 2^b), 0, 2^b - 1)`` and
+    ``x^ = min + (u + 1/2) (max - min) / 2^b``.  The codes are nested by bit
+    shifts exactly like the symmetric mid-rise codes; the range costs a second
+    stored number per group.
+    """
+
+    name: str = "r8"
+    bits: int = 8
+    group: int = 64
+
+    def _group(self, dim: int) -> int:
+        return min(self.group, dim)
+
+    def qdq(self, x: torch.Tensor) -> torch.Tensor:
+        xg = _grouped(_work(x), self._group(x.shape[-1]))
+        lo = _round_to(xg.amin(dim=-1, keepdim=True), torch.float16)
+        hi = _round_to(xg.amax(dim=-1, keepdim=True), torch.float16)
+        width = (hi - lo).clamp(min=1e-6)
+        levels = float(1 << self.bits)
+        u = torch.floor((xg - lo) / width * levels).clamp_(0, levels - 1)
+        return (lo + (u + 0.5) * width / levels).reshape(x.shape).to(x.dtype)
+
+    def metadata_bytes(self, dim: int) -> int:
+        return (dim // self._group(dim)) * 4  # two float16 numbers per group
+
+
 def base_codec(rule: str, bits: int, group: int) -> Codec:
     if rule == "rise":
         return NestedInt(f"i{bits}", bits, group)
+    if rule == "arise":
+        return NestedRange(f"r{bits}", bits, group)
     if rule == "tread":
         return NestedTread(f"t{bits}", bits, group)
     if rule == "affine":
@@ -133,16 +172,18 @@ CONTENT = [f"{rule}{bits}.g{group}{basis}"
                ("rise", 512, ".had"), ("rise", 64, ".had"), ("tread", 512, ".had"),
                ("tread", 64, ".had"), ("rise", 512, ".eqhad"))]
 CONTENT += ["tread8.g512", "rise8.g512.had"]
-ROPE = [f"R:{rule}{bits}{eq}" for bits in (4, 2)
-        for rule, eq in (("rise", ""), ("tread", ""), ("affine", ""), ("rise", ".eq"), ("tread", ".eq"))]
+ROPE = [f"R:{rule}{bits}{rest}" for bits in (4, 2)
+        for rule, rest in (("rise", ""), ("tread", ""), ("affine", ""), ("rise", ".eq"), ("tread", ".eq"),
+                           ("arise", ""), ("rise", ".g16"), ("tread", ".g16"), ("arise", ".g16"))]
 
 
 def rope_codec(name: str, plane_rms: torch.Tensor, d_r: int) -> Codec:
-    """Codec of one layer for a RoPE candidate such as ``R:tread4.eq``."""
+    """Codec of one layer for a RoPE candidate such as ``R:tread4.eq`` or ``R:arise4.g16``."""
     parts = name[2:].split(".")
     rule, bits = parts[0].rstrip("0123456789"), int(parts[0].lstrip("abcdefghijklmnopqrstuvwxyz"))
-    inner = base_codec(rule, bits, min(64, d_r))
-    if len(parts) == 1:
+    group = next((int(x[1:]) for x in parts[1:] if x.startswith("g")), d_r)
+    inner = base_codec(rule, bits, min(group, d_r))
+    if "eq" not in parts[1:]:
         return inner
     scale = torch.cat([plane_rms, plane_rms])  # plane i consists of coordinates i and i + d_r / 2
     return InBasis(name, bits, inner, torch.diag(1.0 / scale), torch.diag(scale))
@@ -171,10 +212,15 @@ def crest(x: torch.Tensor) -> torch.Tensor:
     return x.abs().amax(-1) / x.pow(2).mean(-1).sqrt().clamp(min=1e-12)
 
 
-def relative_error(codec: Codec, x: torch.Tensor) -> float:
-    """Mean over tokens of ``|x^ - x|^2 / |x|^2``."""
-    e = (codec.qdq(x).float() - x).pow(2).sum(-1) / x.pow(2).sum(-1).clamp(min=1e-20)
-    return e.mean().item()
+def relative_error(codec: Codec, x: torch.Tensor) -> tuple[float, float]:
+    """Error of ``codec`` on the tokens ``x [N, D]``: ``(E|e|^2, |E e|^2) / E|x|^2``.
+
+    The second number is the energy of the mean error over the tokens (the
+    bias); it is part of the first.
+    """
+    e = codec.qdq(x).float() - x
+    energy = x.pow(2).sum(-1).mean().clamp(min=1e-20)
+    return (e.pow(2).sum(-1).mean() / energy).item(), (e.mean(0).pow(2).sum() / energy).item()
 
 
 def main() -> None:
@@ -241,9 +287,9 @@ def main() -> None:
             "r_plane_rms_max_over_median": (plane.max() / plane.median()).item(),
         }
         for name in content:
-            row[f"err:{name}"] = relative_error(content_codec(name, channel, rotation), c)
+            row[f"err:{name}"], row[f"bias:{name}"] = relative_error(content_codec(name, channel, rotation), c)
         for name in rope:
-            row[f"err:{name}"] = relative_error(rope_codec(name, plane, d_r), k_r)
+            row[f"err:{name}"], row[f"bias:{name}"] = relative_error(rope_codec(name, plane, d_r), k_r)
         stat_rows.append(row)
         print(f"layer {layer:2d}: crest {row['c_crest_median']:5.1f} (eq {row['c_crest_median_eq']:5.1f}, "
               f"had {row['c_crest_median_had']:4.1f}), top-8 energy {row['c_top8_energy']:.2f}, "
@@ -268,14 +314,14 @@ def main() -> None:
             r_codecs = [rope_codec(name, planes[i], d_r) for i in range(L)]
             spec = [StaticReadSpec(content=lossless_c, rope=r_codecs[i], **protect) for i in range(L)]
             size = L * (lossless_c.bytes_per_token(d_c) + r_codecs[0].bytes_per_token(d_r))
-            error = sum(r[f"err:{name}"] for r in stat_rows) / L
         else:
             codecs = [content_codec(name, rms[i], rotations[i]) for i in range(L)]
             spec = [StaticReadSpec(content=codecs[i], rope=lossless_r, **protect) for i in range(L)]
             size = L * (codecs[0].bytes_per_token(d_c) + lossless_r.bytes_per_token(d_r))
-            error = sum(r[f"err:{name}"] for r in stat_rows) / L
+        error = sum(r[f"err:{name}"] for r in stat_rows) / L
+        bias = sum(r[f"bias:{name}"] for r in stat_rows) / L
         row = {"candidate": name, "path": "rope" if name.startswith("R:") else "content",
-               "bytes_per_token": size, "mean_relative_error": error}
+               "bytes_per_token": size, "mean_relative_error": error, "mean_relative_bias": bias}
         try:
             row.update(compare(base, window_losses(model, windows, spec), skip_first=skip, bucket_edges=edges))
         except Exception as failure:  # noqa: BLE001  one failing candidate must not lose the others
@@ -284,7 +330,7 @@ def main() -> None:
             rows.append(row)
             continue
         rows.append(row)
-        print(f"{name:22s} {size:7.0f} B/tok  error {error:8.5f}  ppl {row['ppl']:9.4f}  "
+        print(f"{name:22s} {size:7.0f} B/tok  error {error:8.5f}  bias {bias:8.5f}  ppl {row['ppl']:9.4f}  "
               f"dnll {row['dnll']:+.5f} +- {row['dnll_se']:.5f}   ({time.time() - t0:.0f} s)", flush=True)
         write_rows(RESULTS / f"codec_study_{tag}.csv", rows, meta)
     write_rows(RESULTS / f"codec_study_{tag}.csv", rows, meta)
