@@ -242,6 +242,35 @@ def latent_attention(
         raise ValueError("a version selector is required when several versions are given")
     B, Tq, H, d_c = q_c.shape
     work = _float_work_dtype(q_c.dtype)
+    if work == torch.float32 and q_c.is_cuda:
+        # Float32 matrix products on tensor cores ("TF32") round their *inputs*
+        # to 11 significant bits and accumulate in float32.  Queries are
+        # bfloat16 values (8 bits) and cache operands are bfloat16 or float16
+        # values (at most 11 bits), so the score product is unaffected; in the
+        # value product the softmax weights are rounded to 11 bits, which is
+        # precisely what the GPU kernels do (float16 weights).  The mode is
+        # several times faster and is switched on for this function only.
+        previous = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = True
+        try:
+            return _latent_attention(q_c, q_r, versions, q_pos, k_pos, select, query_block, work)
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = previous
+    return _latent_attention(q_c, q_r, versions, q_pos, k_pos, select, query_block, work)
+
+
+def _latent_attention(
+    q_c: torch.Tensor,
+    q_r: torch.Tensor,
+    versions: Sequence[tuple[torch.Tensor, torch.Tensor]],
+    q_pos: torch.Tensor,
+    k_pos: torch.Tensor,
+    select: VersionSelector | None,
+    query_block: int,
+    work: torch.dtype,
+) -> torch.Tensor:
+    """Implementation of :func:`latent_attention` (see there)."""
+    B, Tq, H, d_c = q_c.shape
     cs = [c.to(work) for c, _ in versions]
     rs = [r.to(work) for _, r in versions]
     out = torch.empty(B, Tq, H, d_c, dtype=work, device=q_c.device)

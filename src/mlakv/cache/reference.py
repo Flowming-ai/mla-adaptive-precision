@@ -193,6 +193,19 @@ class ReferenceCache:
             state.view[path][lo:hi] = codec.qdq(exact.to(self.work_dtype))
             state.codecs[path][page] = codec
 
+    def set_range_codec(
+        self, seq_id: int, layer: int, path: str, lo: int, hi: int, codec: Codec
+    ) -> None:
+        """Store tokens ``lo .. hi - 1`` of one path with ``codec`` (token granular).
+
+        Used by baselines whose protected window is defined in tokens rather
+        than pages.  Only the read view changes; the page-level tags that
+        ``bytes_used`` counts are left alone, so memory figures of such
+        baselines are computed from their own formulas instead.
+        """
+        state = self._seqs[seq_id].layers[layer]
+        state.view[path][lo:hi] = codec.qdq(state.exact[path][lo:hi].to(self.work_dtype))
+
     # ------------------------------------------------------------------
     # Control interface shared with ArenaCache (used by the precision controller)
     # ------------------------------------------------------------------
