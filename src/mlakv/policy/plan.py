@@ -194,7 +194,7 @@ class SensitivityTable:
         return SensitivityTable(self.num_layers, dict(self.delta), dict(self.stderr), dict(self.meta),
                                 dict(self.level), dict(self.level_stderr))
 
-    def pooled(self, significance: float | None = 0.01) -> SensitivityTable:
+    def pooled(self, significance: float | None = 0.01, share_profile: bool = False) -> SensitivityTable:
         """The estimates the allocators use (see the module docstring).
 
         For every path and width, with the measured entries ``x_l`` and their
@@ -223,6 +223,15 @@ class SensitivityTable:
         Finally the estimates are made non-negative and non-decreasing as bits
         are removed.  ``meta["groups"]`` records ``mu``, ``tau`` and the level
         of every group.  Entries without a standard error are taken as exact.
+
+        ``share_profile`` (needs the levels) uses the entries of the lowest
+        width only.  Their estimates, formed as above, give every layer its
+        share of the loss of a path, and the levels of the other widths are
+        distributed over the layers in those shares.  The reasoning: while the
+        quantisation error is small, the loss a layer adds is its curvature
+        times the error variance, so widths differ by a factor that is common
+        to all layers; and the lowest width is where the entries are large
+        enough to be measured.
         """
         out = self._copy()
         L = self.num_layers
@@ -257,9 +266,19 @@ class SensitivityTable:
                     out.delta[k] = e
                 groups[f"{path}{bits}"] = {"mean": mu, "tau": math.sqrt(tau2), "level": level,
                                            "sum_of_entries": sum(x), "apart": sorted(apart)}
+        if share_profile and self.level:
+            low = 2  # the lowest width
+            for path in PATHS:
+                shares = [max(out.delta[(layer, path, low)], 0.0) for layer in range(L)]
+                total = sum(shares)
+                shares = [v / total for v in shares] if total > 0.0 else [1.0 / L] * L
+                for bits in (8, 4):
+                    for layer in range(L):
+                        out.delta[(layer, path, bits)] = max(self.level[(path, bits)], 0.0) * shares[layer]
         out = out.monotone()
         out.meta["estimator"] = "pooled"
         out.meta["significance"] = significance
+        out.meta["share_profile"] = bool(share_profile and self.level)
         out.meta["groups"] = groups
         return out
 
@@ -372,7 +391,7 @@ def chi_square_quantile(df: int, upper: float) -> float:
 
 
 #: How the allocators turn a measured table into the numbers they optimise.
-ESTIMATORS = ("pooled", "ucb", "raw")
+ESTIMATORS = ("pooled", "profile", "ucb", "raw")
 
 #: Pooling sets an entry apart from its group when it is more than this many
 #: standard deviations (measurement error and spread of the group) above the mean.
@@ -383,12 +402,16 @@ def allocation_table(table: SensitivityTable, estimator: str = "pooled") -> Sens
     """The table an allocator works with.
 
     ``"pooled"``  :meth:`SensitivityTable.pooled` (the method of this project);
+    ``"profile"`` the same with one layer profile per path, taken from the
+                  lowest width (``share_profile``);
     ``"ucb"``     every entry on its own, charged two standard errors
                   (:meth:`SensitivityTable.conservative`; ablation);
     ``"raw"``     the measured means, made monotone (for tables without errors).
     """
     if estimator == "pooled":
         return table.pooled()
+    if estimator == "profile":
+        return table.pooled(share_profile=True)
     if estimator == "ucb":
         return table.conservative(2.0)
     if estimator == "raw":

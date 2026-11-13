@@ -15,6 +15,10 @@ Candidates
                       fixed by the level (the estimator of this project);
 ``pooled, no test``   the same without the test: the moment estimate of the
                       between-layer variance is used whenever it is positive;
+``shared profile``    pooled, with one layer profile per path: the estimates of
+                      the 2-bit entries say which share of a path's loss a
+                      layer carries, and the levels of the other widths are
+                      distributed in those shares;
 ``one by one``        every entry on its own, plus two standard errors;
 ``none``              the ladder that ignores the table (all layers of a path
                       are lowered together).
@@ -72,6 +76,7 @@ def main() -> None:
     estimates = {
         "pooled": table.pooled(args.significance),
         "pooled, no test": table.pooled(None),
+        "shared profile": table.pooled(args.significance, share_profile=True),
         "one by one": table.conservative(2.0),
     }
     # The estimates are final: the ladders are built from them as they are.
