@@ -15,7 +15,7 @@ The rest of this document describes how the CSV files themselves are produced.
 git clone https://github.com/Flowming-ai/mla-adaptive-precision.git
 cd mla-adaptive-precision
 uv sync                 # creates .venv with the versions pinned in uv.lock
-make test               # 115 tests; the GPU tests are skipped without CUDA
+make test               # 143 tests; the GPU tests are skipped without CUDA
 ```
 
 Python 3.12, PyTorch 2.11.0 (CUDA 12.8 build), Triton 3.6.0, Linux. The CUDA
