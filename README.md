@@ -44,7 +44,7 @@ changed, `docs/FILES.md` describes every file.
 git clone https://github.com/Flowming-ai/mla-adaptive-precision.git
 cd mla-adaptive-precision
 uv sync
-make test          # 114 tests (GPU tests are skipped without CUDA)
+make test          # 115 tests (GPU tests are skipped without CUDA)
 ```
 
 Python 3.12, PyTorch 2.11 (CUDA 12.8 build), Triton 3.6; all versions are locked

@@ -294,3 +294,29 @@ def test_one_scale_per_token_uses_the_folded_kernel_path(c_bits, r_bits):
     for _ in range(2):
         a, b = both(1)
         _close(a, b, TOL_BF16)
+
+
+def test_demoting_several_layers_at_once_equals_layer_by_layer():
+    """``demote_layers`` (one kernel launch for all layers) stores what per-layer calls store.
+
+    The layers start from *different* precisions, so one call has to encode
+    exact pages of one layer and truncate integer pages of the other, and it
+    must skip the pages that are already low enough.
+    """
+    pair = Pair(_config())
+    for seq, n in ((0, 150), (1, 100)):
+        pair.add(seq)
+        pair.step([seq], n=n)
+    pair.demote(1, "c", 0, range(2), 8)   # layer 1 already holds two 8-bit pages
+    pair.demote(1, "r", 1, range(3), 2)   # ... and three RoPE pages that are lower than the target
+    pages = [(0, p) for p in range(6)] + [(1, p) for p in range(4)]
+    for path, bits in (("c", 4), ("r", 4)):
+        freed = pair.arena.demote_layers([0, 1], path, pages, bits)
+        assert freed == pair.ref.demote_layers([0, 1], path, pages, bits) > 0
+    assert pair.arena.page_bits(0, 0, "c")[:6].tolist() == [4] * 6
+    assert pair.arena.page_bits(1, 1, "r")[:4].tolist() == [2, 2, 2, 4]  # never raised
+    for seq in (0, 1):
+        pair.check_storage(seq)
+    for out_a, out_r in pair.step([0, 1]):  # and the kernels read the result correctly
+        _close(out_a, out_r, TOL_BF16)
+    assert pair.arena.demote_layers([0, 1], "c", pages, 4) == 0  # nothing left to do
