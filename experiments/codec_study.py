@@ -29,7 +29,11 @@ Two things are measured:
 
 Candidates are named ``<rule><bits>.g<group>[.<basis>]`` for the content latent
 (the RoPE key is then stored with 8-bit codes, which are lossless) and
-``R:<rule><bits>`` for the RoPE key (content latent then 8-bit).
+``R:<rule><bits>[.eq]`` for the RoPE key (content latent then 8-bit).  The RoPE
+key cannot be rotated freely: it consists of ``d_r / 2`` planes that the
+position encoding turns by different angles, and only a scaling of whole planes
+commutes with that.  ``.eq`` divides every plane by its root-mean-square value,
+which can be folded into the projection weights on both sides.
 
 Example::
 
@@ -168,7 +172,19 @@ CONTENT = [f"{rule}{bits}.g{group}{basis}"
                ("rise", 512, ".had"), ("rise", 64, ".had"), ("tread", 512, ".had"),
                ("tread", 64, ".had"), ("rise", 512, ".eqhad"))]
 CONTENT += ["tread8.g512", "rise8.g512.had"]
-ROPE = [f"R:{rule}{bits}" for bits in (4, 2) for rule in ("rise", "tread", "affine")]
+ROPE = [f"R:{rule}{bits}{eq}" for bits in (4, 2)
+        for rule, eq in (("rise", ""), ("tread", ""), ("affine", ""), ("rise", ".eq"), ("tread", ".eq"))]
+
+
+def rope_codec(name: str, plane_rms: torch.Tensor, d_r: int) -> Codec:
+    """Codec of one layer for a RoPE candidate such as ``R:tread4.eq``."""
+    parts = name[2:].split(".")
+    rule, bits = parts[0].rstrip("0123456789"), int(parts[0].lstrip("abcdefghijklmnopqrstuvwxyz"))
+    inner = base_codec(rule, bits, min(64, d_r))
+    if len(parts) == 1:
+        return inner
+    scale = torch.cat([plane_rms, plane_rms])  # plane i consists of coordinates i and i + d_r / 2
+    return InBasis(name, bits, inner, torch.diag(1.0 / scale), torch.diag(scale))
 
 
 class Probe(StaticReadSpec):
@@ -235,13 +251,16 @@ def main() -> None:
     probes = [Probe() for _ in range(L)]
     for w in token_windows(docs, args.stat_length, args.stat_windows, cfg.bos_token_id, seed=args.seed):
         model(w.unsqueeze(0).to(model.device), read_spec=probes)
-    rms, rotations, stat_rows = [], [], []
+    rms, planes, rotations, stat_rows = [], [], [], []
     for layer, probe in enumerate(probes):
         c, k_r = torch.cat(probe.c), torch.cat(probe.k_r)
         probe.c, probe.k_r = [], []
         channel = c.pow(2).mean(0).sqrt().clamp(min=1e-6)
         rotation = hadamard(d_c, args.seed + layer, c.device)
+        half = d_r // 2
+        plane = ((k_r[:, :half].pow(2) + k_r[:, half:].pow(2)).mean(0) / 2).sqrt().clamp(min=1e-6)
         rms.append(channel)
+        planes.append(plane)
         rotations.append(rotation)
         energy = c.pow(2)
         row = {
@@ -256,17 +275,18 @@ def main() -> None:
             "c_channel_rms_max_over_median": (channel.max() / channel.median()).item(),
             "r_crest_median": crest(k_r).median().item(),
             "r_crest_p95": crest(k_r).quantile(0.95).item(),
+            "r_crest_median_eq": crest(k_r / torch.cat([plane, plane])).median().item(),
             "r_kurtosis": ((k_r / k_r.pow(2).mean().sqrt()).pow(4).mean()).item(),
+            "r_plane_rms_max_over_median": (plane.max() / plane.median()).item(),
         }
         for name in content:
             row[f"err:{name}"] = relative_error(content_codec(name, channel, rotation), c)
         for name in rope:
-            rule, bits = name[2:-1], int(name[-1])
-            row[f"err:{name}"] = relative_error(base_codec(rule, bits, min(64, d_r)), k_r)
+            row[f"err:{name}"] = relative_error(rope_codec(name, plane, d_r), k_r)
         stat_rows.append(row)
         print(f"layer {layer:2d}: crest {row['c_crest_median']:5.1f} (eq {row['c_crest_median_eq']:5.1f}, "
               f"had {row['c_crest_median_had']:4.1f}), top-8 energy {row['c_top8_energy']:.2f}, "
-              f"RoPE crest {row['r_crest_median']:4.1f}", flush=True)
+              f"RoPE crest {row['r_crest_median']:4.1f} (eq {row['r_crest_median_eq']:4.1f})", flush=True)
     write_rows(RESULTS / f"codec_study_{tag}_latents.csv", stat_rows, vars(args))
     del probes
 
@@ -284,10 +304,9 @@ def main() -> None:
     for name in content + rope:
         t0 = time.time()
         if name.startswith("R:"):
-            rule, bits = name[2:-1], int(name[-1])
-            r_codec = base_codec(rule, bits, min(64, d_r))
-            spec = [StaticReadSpec(content=lossless_c, rope=r_codec, **protect) for _ in range(L)]
-            size = L * (lossless_c.bytes_per_token(d_c) + r_codec.bytes_per_token(d_r))
+            r_codecs = [rope_codec(name, planes[i], d_r) for i in range(L)]
+            spec = [StaticReadSpec(content=lossless_c, rope=r_codecs[i], **protect) for i in range(L)]
+            size = L * (lossless_c.bytes_per_token(d_c) + r_codecs[0].bytes_per_token(d_r))
             error = sum(r[f"err:{name}"] for r in stat_rows) / L
         else:
             codecs = [content_codec(name, rms[i], rotations[i]) for i in range(L)]
