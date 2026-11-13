@@ -51,7 +51,10 @@ def environment() -> dict:
     info["git_commit"] = _run(["git", "-C", str(repo), "rev-parse", "HEAD"])
     # Tracked files only: freshly written result files do not make the code "dirty".
     info["git_dirty"] = bool(
-        _run(["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=no"])
+        # Result and figure files are tracked and rewritten by the experiments
+        # themselves; only changes to code and documents make a run "dirty".
+        _run(["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=no",
+              "--", ".", ":!results", ":!figures"])
     )
     if torch.cuda.is_available():
         props = torch.cuda.get_device_properties(0)
