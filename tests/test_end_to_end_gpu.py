@@ -164,7 +164,7 @@ def test_serving_engine_on_the_arena_cache(model):
     from mlakv.serve.workload import make_requests
 
     cfg = model.config
-    geo = CacheGeometry(cfg.kv_lora_rank, cfg.qk_rope_head_dim)
+    geo = CacheGeometry(cfg.kv_lora_rank, cfg.qk_rope_head_dim, tread=I8.tread)
     ladder = uniform_ladder(cfg.num_hidden_layers, geo)
     g = torch.Generator().manual_seed(0)
     docs = [torch.randint(0, cfg.vocab_size, (400,), generator=g) for _ in range(4)]

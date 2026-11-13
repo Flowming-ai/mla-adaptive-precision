@@ -95,6 +95,7 @@ def main() -> None:
         "model", "sensitivity", "max_prompt_tokens", "content_group", "recent_pages",
         "sink_pages", "z", "page_size", "seed", "per_bucket")}
     settings["latent_basis"] = model.latent_basis_meta
+    settings["codes"] = "tread" if geometry.tread else "rise"
     done: dict[tuple[str, str, int], dict] = {}
     if preds_path.exists() and not args.fresh:
         lines = preds_path.read_text().splitlines()

@@ -4,12 +4,16 @@ Two conversions exist, mirroring :mod:`mlakv.quant.codecs`:
 
 ``encode``  bfloat16 page -> nested integer codes of ``BITS`` bits + float16 scales
     Per token and group of ``G`` coordinates: ``s = max|x|`` (stored as float16),
-    ``u = clamp(floor((x / s + 1) * 2^(BITS-1)), 0, 2^BITS - 1)``.
+    then the code of the rounding rule: mid-rise
+    ``u = clamp(floor((x / s + 1) * 2^(BITS-1)), 0, 2^BITS - 1)`` or mid-tread
+    ``u = (clamp(floor(x / (s / 127) + 1/2), -127, 127) + 127) // w`` with
+    ``w = 1, 17, 85`` for 8, 4, 2 bits.
 
 ``truncate``  integer page of ``FROM`` bits -> integer page of ``TO`` bits
-    ``u_to = u_from >> (FROM - TO)``.  Integer-only: the scales are not touched
-    and stay where they are.  Because the codes are nested, the result is
-    bit-identical to encoding the original bfloat16 values at ``TO`` bits.
+    ``u_to = u_from >> (FROM - TO)`` (mid-rise) or ``u_to = u_from // 17, 5, 85``
+    (mid-tread).  Integer-only: the scales are not touched and stay where they
+    are.  Because the codes are nested, the result is bit-identical to
+    encoding the original bfloat16 values at ``TO`` bits.
 
 In place
 --------
@@ -40,6 +44,8 @@ import torch
 import triton
 import triton.language as tl
 
+from mlakv.quant.codecs import TREAD_WEIGHT
+
 # Triton kernels may only read module-level values that are wrapped as constexpr.
 _TINY = tl.constexpr(1e-6)  # must equal mlakv.quant.codecs._TINY
 _FP16_MAX = tl.constexpr(65504.0)
@@ -56,6 +62,8 @@ def _encode_kernel(
     BITS: tl.constexpr,
     PAGE: tl.constexpr,
     UNIT: tl.constexpr,
+    TREAD: tl.constexpr,  # rounding rule: mid-tread (True) or mid-rise (False)
+    WEIGHT: tl.constexpr,  # mid-tread only: 8-bit steps per step of this bit width (1, 17, 85)
 ):
     w = tl.program_id(0)
     blk = tl.load(wl_ptr + 2 * w + 0).to(tl.int64)
@@ -89,8 +97,14 @@ def _encode_kernel(
             # ``/`` compiles to a fast, not correctly rounded division on the
             # GPU; div_rn is the IEEE division, which makes the codes
             # bit-identical to those of the host codec.
-            u = tl.floor((tl.div_rn(x, s_wide) + 1.0) * (1 << (BITS - 1)))
-            u = tl.minimum(tl.maximum(u, 0.0), (1 << BITS) - 1).to(tl.int32)
+            if TREAD:
+                # 8-bit code first (nearest integer, half up), then its quotient:
+                # the same two steps as mlakv.quant.codecs.nested_encode.
+                u = tl.floor(tl.div_rn(x, s_wide * (1.0 / 127.0)) + 0.5)
+                u = (tl.minimum(tl.maximum(u, -127.0), 127.0).to(tl.int32) + 127) // WEIGHT
+            else:
+                u = tl.floor((tl.div_rn(x, s_wide) + 1.0) * (1 << (BITS - 1)))
+                u = tl.minimum(tl.maximum(u, 0.0), (1 << BITS) - 1).to(tl.int32)
             packed = packed | (u << (f * BITS))
 
         # All loads of this token are done; now it may be overwritten.
@@ -107,6 +121,7 @@ def _truncate_kernel(
     TO: tl.constexpr,
     PAGE: tl.constexpr,
     UNIT: tl.constexpr,
+    DIVISOR: tl.constexpr,  # 0: mid-rise (shift); otherwise mid-tread, u_to = u_from // DIVISOR
 ):
     w = tl.program_id(0)
     page = arena_u8_ptr + tl.load(wl_ptr + 2 * w).to(tl.int64) * UNIT
@@ -126,7 +141,11 @@ def _truncate_kernel(
         for j in tl.static_range(RATIO):
             raw = tl.load(page + t * SRC_BYTES + offs_k * RATIO + j).to(tl.int32)
             for f in tl.static_range(SRC_FIELDS):
-                code = ((raw >> (f * FROM)) & SRC_MASK) >> SHIFT
+                code = (raw >> (f * FROM)) & SRC_MASK
+                if DIVISOR:
+                    code = code // DIVISOR
+                else:
+                    code = code >> SHIFT
                 out = out | (code << ((j * SRC_FIELDS + f) * TO))
         tl.store(page + t * DST_BYTES + offs_k, out.to(tl.uint8))
 
@@ -145,6 +164,7 @@ def encode_pages(
     bits: int,
     page: int,
     unit: int,
+    tread: bool = False,
 ) -> None:
     """Quantise bfloat16 pages to ``bits``-bit nested codes in place.
 
@@ -154,6 +174,7 @@ def encode_pages(
     _encode_kernel[(worklist.shape[0],)](
         arena_bf16, arena, arena_f16, worklist,
         D=dim, G=group, BITS=bits, PAGE=page, UNIT=unit,
+        TREAD=tread, WEIGHT=TREAD_WEIGHT[bits],
         num_warps=1,
     )
 
@@ -167,10 +188,12 @@ def truncate_pages(
     to_bits: int,
     page: int,
     unit: int,
+    tread: bool = False,
 ) -> None:
-    """Drop the low bits of integer pages in place (``from_bits`` -> ``to_bits``)."""
+    """Lower integer pages from ``from_bits`` to ``to_bits`` in place."""
+    divisor = TREAD_WEIGHT[to_bits] // TREAD_WEIGHT[from_bits] if tread else 0
     _truncate_kernel[(worklist.shape[0],)](
         arena, worklist,
-        D=dim, FROM=from_bits, TO=to_bits, PAGE=page, UNIT=unit,
+        D=dim, FROM=from_bits, TO=to_bits, PAGE=page, UNIT=unit, DIVISOR=divisor,
         num_warps=1,
     )

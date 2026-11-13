@@ -283,7 +283,7 @@ def test_one_scale_per_token_uses_the_folded_kernel_path(c_bits, r_bits):
     both(64 * 6 + 3)
     pages = range(5)
     arena.demote(0, "c", [(0, p) for p in pages], c_bits)
-    ref.set_page_codec(0, 0, "c", pages, NestedInt(f"i{c_bits}", c_bits, group=512))
+    ref.set_page_codec(0, 0, "c", pages, NestedInt(f"i{c_bits}", c_bits, group=512, tread=I8.tread))
     if r_bits != 16:
         arena.demote(0, "r", [(0, p) for p in pages], r_bits)
         ref.set_page_codec(0, 0, "r", pages, CODEC[r_bits])

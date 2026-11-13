@@ -8,7 +8,7 @@ from mlakv.cache.reference import ReferenceCache
 from mlakv.eval.generate import PlanRule, TokenWindowRule, greedy_generate, ladder_for_plan
 from mlakv.eval.ppl import compare, position_buckets, window_losses
 from mlakv.policy.plan import CacheGeometry, Plan, plan_after
-from mlakv.quant.codecs import BF16, FP8, I2, AffineInt
+from mlakv.quant.codecs import BF16, FP8, I2, I8, AffineInt
 from mlakv.quant.readspec import uniform_spec
 
 PAGE = 8
@@ -28,7 +28,7 @@ def _manual_greedy(model, prompt, steps):
 
 def test_exact_generation_matches_repeated_full_forwards(tiny_model):
     cfg = tiny_model.config
-    geo = CacheGeometry(cfg.kv_lora_rank, cfg.qk_rope_head_dim)
+    geo = CacheGeometry(cfg.kv_lora_rank, cfg.qk_rope_head_dim, tread=I8.tread)
     cache = ReferenceCache(cfg, page_size=PAGE, dtype=torch.float64)
     rule = PlanRule(cache, Plan.uniform(cfg.num_hidden_layers), geo, recent_pages=1)
     prompt = _prompt(cfg)
@@ -39,7 +39,7 @@ def test_exact_generation_matches_repeated_full_forwards(tiny_model):
 
 def test_plan_rule_quantises_old_pages_only(tiny_model):
     cfg = tiny_model.config
-    geo = CacheGeometry(cfg.kv_lora_rank, cfg.qk_rope_head_dim)
+    geo = CacheGeometry(cfg.kv_lora_rank, cfg.qk_rope_head_dim, tread=I8.tread)
     plan = Plan.uniform(cfg.num_hidden_layers, 2, 4)
     assert plan_after(ladder_for_plan(plan, geo), cfg.num_hidden_layers, 2 * cfg.num_hidden_layers) == plan
     cache = ReferenceCache(cfg, page_size=PAGE, dtype=torch.float64)
@@ -88,7 +88,7 @@ def test_token_window_rule_matches_the_simulated_forward(tiny_model):
 
 def test_generation_stops_at_eos(tiny_model):
     cfg = tiny_model.config
-    geo = CacheGeometry(cfg.kv_lora_rank, cfg.qk_rope_head_dim)
+    geo = CacheGeometry(cfg.kv_lora_rank, cfg.qk_rope_head_dim, tread=I8.tread)
     cache = ReferenceCache(cfg, page_size=PAGE, dtype=torch.float64)
     rule = PlanRule(cache, Plan.uniform(cfg.num_hidden_layers), geo)
     prompt = _prompt(cfg, 20, seed=3)

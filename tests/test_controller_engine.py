@@ -23,6 +23,7 @@ from mlakv.calib.sensitivity import (
 )
 from mlakv.policy.controller import ControllerConfig, PrecisionController
 from mlakv.policy.plan import CacheGeometry, Plan, demotion_ladder, plan_after
+from mlakv.quant.codecs import I8
 from mlakv.serve.engine import ServingEngine
 from mlakv.serve.metrics import percentile, summarize
 from mlakv.serve.workload import BudgetTrace, Request, make_requests, poisson_arrivals
@@ -31,7 +32,7 @@ PAGE = 8
 
 
 def _geometry(config):
-    return CacheGeometry(config.kv_lora_rank, config.qk_rope_head_dim)
+    return CacheGeometry(config.kv_lora_rank, config.qk_rope_head_dim, tread=I8.tread)
 
 
 def _docs(config, count=6, length=400, seed=0):

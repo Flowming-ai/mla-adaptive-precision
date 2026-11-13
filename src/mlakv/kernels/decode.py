@@ -42,15 +42,17 @@ Design
   product is a sum over coordinates, so it can be taken stream by stream
   against the matching strided slice of the query, and each stream accumulates
   its own slice of the output.  Extracting a stream is one shift and one mask.
-* **Scale folding.**  A code ``u`` stands for ``(2u + 1 - 2^bits) * step`` with
-  ``step = scale / 2^bits``.  When a token has a *single* scale for a path
+* **Scale folding.**  A code ``u`` stands for an integer times a step: mid-rise
+  ``(2u + 1 - 2^bits) * step`` with ``step = scale / 2^bits``, mid-tread
+  ``(u - M) * step`` with ``step = scale * w / 127`` (``M = 127, 7, 1`` and
+  ``w = 1, 17, 85`` for 8, 4, 2 bits).  When a token has a *single* scale for a path
   (always true for the RoPE key, true for the content latent when the cache is
   configured with one scale per token), the multiplication is moved out of the
   ``[tokens, d]`` tile onto the ``[H, tokens]`` score tile::
 
       s[h, t] = step[t] * (q[h] . v[t]),      o[h] = sum_t (p[h, t] * step[t]) v[t]
 
-  with ``v`` the exact odd integers.  This removes one multiply per cached
+  with ``v`` the exact integers.  This removes one multiply per cached
   number, which measurements showed to be the dominant cost of the integer
   path.  With one scale per group of 64 coordinates the product has to be
   formed element-wise; both variants are implemented and compared in the
@@ -65,6 +67,8 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+
+from mlakv.quant.codecs import TREAD_MAX, tread_step_factor
 
 #: int32 fields per work-list entry: slot, row, first page, number of full pages,
 #: output index, tail flag (1 = the page after the full pages is the partly filled
@@ -85,24 +89,29 @@ def _stream(
     BLOCK: tl.constexpr,
     NG: tl.constexpr,  # scale groups per token
     GS: tl.constexpr,  # coordinates of one group that fall into one stream
+    CENTRE: tl.constexpr,  # 0: mid-rise; otherwise mid-tread with this code for zero (M = 127, 7, 1)
 ):
     """Operand tile ``[BLOCK, NBYTES]`` of stream ``f`` as float16.
 
-    With ``FOLD`` the tile holds the exact odd integers ``2u + 1 - 2^BITS`` and
-    the caller applies ``step`` to the scores; otherwise the tile holds the
-    de-quantised values.  Either way a token with ``step == 0`` (masked out)
-    contributes nothing.
+    With ``FOLD`` the tile holds the exact integers (``2u + 1 - 2^BITS`` for
+    mid-rise, ``u - M`` for mid-tread) and the caller applies ``step`` to the
+    scores; otherwise the tile holds the de-quantised values.  Either way a
+    token with ``step == 0`` (masked out) contributes nothing.
     """
     code = ((raw >> (f * BITS)) & ((1 << BITS) - 1)).to(tl.int32)
-    odd = 2 * code + 1 - (1 << BITS)
-    if FOLD:
-        tile = odd.to(tl.float16)
+    if CENTRE:
+        integer = code - CENTRE
     else:
-        # Float32 product of an 8-bit integer and an 11-bit significand is exact;
-        # rounding it once to float16 is the IEEE float16 product, i.e. exactly
-        # what mlakv.quant.codecs.nested_decode computes.
+        integer = 2 * code + 1 - (1 << BITS)
+    if FOLD:
+        tile = integer.to(tl.float16)
+    else:
+        # The float32 product rounded once to float16: exactly what
+        # mlakv.quant.codecs.nested_decode computes.  (For mid-rise the product
+        # of an 8-bit integer and an 11-bit significand is exact in float32, so
+        # this is the IEEE float16 product.)
         wide = tl.reshape(tl.broadcast_to(step[:, :, None], [BLOCK, NG, GS]), [BLOCK, NG * GS])
-        tile = (odd.to(tl.float32) * wide).to(tl.float16)
+        tile = (integer.to(tl.float32) * wide).to(tl.float16)
     return tile
 
 
@@ -149,6 +158,12 @@ def _decode_partial_kernel(
     PAGE: tl.constexpr,
     BLOCK: tl.constexpr,
     UNIT: tl.constexpr,
+    # Rounding rule of the integer codes of each path: step = scale * FACTOR, and
+    # CENTRE is the code of zero for mid-tread codes, 0 for mid-rise codes.
+    C_FACTOR: tl.constexpr,
+    R_FACTOR: tl.constexpr,
+    C_CENTRE: tl.constexpr,
+    R_CENTRE: tl.constexpr,
 ):
     w = tl.program_id(0)
     slot = tl.load(wl_ptr + w * WL_STRIDE + 0)
@@ -236,21 +251,19 @@ def _decode_partial_kernel(
                 )
                 sc_ptr = arena_f16_ptr + c_soff * (UNIT // 2)
                 if FOLD_C:  # one scale per token
-                    step_c = tl.load(sc_ptr + offs_i, mask=full, other=0.0).to(tl.float32) * (
-                        1.0 / (1 << C_BITS)
-                    )
+                    step_c = tl.load(sc_ptr + offs_i, mask=full, other=0.0).to(tl.float32) * C_FACTOR
                 else:  # NGC scales per token
                     step_c = tl.load(
                         sc_ptr + offs_i[:, None] * NGC + tl.arange(0, NGC)[None, :]
-                    ).to(tl.float32) * (1.0 / (1 << C_BITS))
-                c0 = _stream(raw_c, step_c, 0, C_BITS, FOLD_C, BLOCK, NGC, GC // NSC)
+                    ).to(tl.float32) * C_FACTOR
+                c0 = _stream(raw_c, step_c, 0, C_BITS, FOLD_C, BLOCK, NGC, GC // NSC, C_CENTRE)
                 s = _qk(qc0, c0, WC)
                 if NSC > 1:
-                    c1 = _stream(raw_c, step_c, 1, C_BITS, FOLD_C, BLOCK, NGC, GC // NSC)
+                    c1 = _stream(raw_c, step_c, 1, C_BITS, FOLD_C, BLOCK, NGC, GC // NSC, C_CENTRE)
                     s += _qk(qc1, c1, WC)
                 if NSC > 2:
-                    c2 = _stream(raw_c, step_c, 2, C_BITS, FOLD_C, BLOCK, NGC, GC // NSC)
-                    c3 = _stream(raw_c, step_c, 3, C_BITS, FOLD_C, BLOCK, NGC, GC // NSC)
+                    c2 = _stream(raw_c, step_c, 2, C_BITS, FOLD_C, BLOCK, NGC, GC // NSC, C_CENTRE)
+                    c3 = _stream(raw_c, step_c, 3, C_BITS, FOLD_C, BLOCK, NGC, GC // NSC, C_CENTRE)
                     s += _qk(qc2, c2, WC) + _qk(qc3, c3, WC)
                 if FOLD_C:
                     s = s * step_c[None, :]
@@ -267,21 +280,19 @@ def _decode_partial_kernel(
                 )
                 sr_ptr = arena_f16_ptr + r_soff * (UNIT // 2)
                 if FOLD_R:
-                    step_r = tl.load(sr_ptr + offs_i, mask=full, other=0.0).to(tl.float32) * (
-                        1.0 / (1 << R_BITS)
-                    )
+                    step_r = tl.load(sr_ptr + offs_i, mask=full, other=0.0).to(tl.float32) * R_FACTOR
                 else:
                     step_r = tl.load(
                         sr_ptr + offs_i[:, None] * NGR + tl.arange(0, NGR)[None, :]
-                    ).to(tl.float32) * (1.0 / (1 << R_BITS))
-                r0 = _stream(raw_r, step_r, 0, R_BITS, FOLD_R, BLOCK, NGR, GR // NSR)
+                    ).to(tl.float32) * R_FACTOR
+                r0 = _stream(raw_r, step_r, 0, R_BITS, FOLD_R, BLOCK, NGR, GR // NSR, R_CENTRE)
                 sr = _qk(qr0, r0, WR)
                 if NSR > 1:
-                    r1 = _stream(raw_r, step_r, 1, R_BITS, FOLD_R, BLOCK, NGR, GR // NSR)
+                    r1 = _stream(raw_r, step_r, 1, R_BITS, FOLD_R, BLOCK, NGR, GR // NSR, R_CENTRE)
                     sr += _qk(qr1, r1, WR)
                 if NSR > 2:
-                    r2 = _stream(raw_r, step_r, 2, R_BITS, FOLD_R, BLOCK, NGR, GR // NSR)
-                    r3 = _stream(raw_r, step_r, 3, R_BITS, FOLD_R, BLOCK, NGR, GR // NSR)
+                    r2 = _stream(raw_r, step_r, 2, R_BITS, FOLD_R, BLOCK, NGR, GR // NSR, R_CENTRE)
+                    r3 = _stream(raw_r, step_r, 3, R_BITS, FOLD_R, BLOCK, NGR, GR // NSR, R_CENTRE)
                     sr += _qk(qr2, r2, WR) + _qk(qr3, r3, WR)
                 if FOLD_R:
                     sr = sr * step_r[None, :]
@@ -453,17 +464,33 @@ def decode_partial(
     unit: int,
     block: int | None = None,
     num_warps: int | None = None,
+    tread: bool = False,
 ) -> None:
-    """Launch the ``(c_bits, r_bits)`` kernel variant on ``count`` work-list entries."""
+    """Launch the ``(c_bits, r_bits)`` kernel variant on ``count`` work-list entries.
+
+    ``tread`` selects the rounding rule of the integer codes (mid-tread or
+    mid-rise, see :mod:`mlakv.quant.codecs`); it is a compile-time constant of
+    the kernel like the bit widths.
+    """
     block = block or pick_block(page, dc)
     if num_warps is None:
         num_warps = 4  # fastest in the tuning sweep for every precision (docs/DESIGN.md)
+
+    def rule(bits: int) -> tuple[float, int]:  # (step / scale, code of zero or 0)
+        if bits == 16:
+            return 1.0, 0
+        if tread:
+            return tread_step_factor(bits), TREAD_MAX[bits]
+        return 1.0 / (1 << bits), 0
+
+    (c_factor, c_centre), (r_factor, r_centre) = rule(c_bits), rule(r_bits)
     _decode_partial_kernel[(count,)](
         q_bf16, q_f16, arena, arena_bf16, arena_f16,
         c_off, c_soff, r_off, r_soff, ntok, worklist, out, m, l,
         c_off.shape[-1],
         H=H, DC=dc, DR=dr, GC=gc, GR=gr, C_BITS=c_bits, R_BITS=r_bits,
         PAGE=page, BLOCK=block, UNIT=unit,
+        C_FACTOR=c_factor, R_FACTOR=r_factor, C_CENTRE=c_centre, R_CENTRE=r_centre,
         num_warps=num_warps,
     )
 

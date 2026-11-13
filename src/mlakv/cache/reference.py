@@ -31,7 +31,7 @@ import torch
 
 from mlakv.config import MLAConfig
 from mlakv.model.mla import latent_attention
-from mlakv.quant.codecs import BF16, Codec, NestedInt, group_size_for
+from mlakv.quant.codecs import BF16, Codec, NestedInt, default_tread, group_size_for
 
 PATHS = ("c", "r")  # content latent, RoPE key
 
@@ -71,8 +71,11 @@ class ReferenceCache:
         device: torch.device | str | None = None,
         dtype: torch.dtype = torch.bfloat16,
         content_group: int | None = None,
+        tread: bool | None = None,
     ) -> None:
         self.config = config
+        # Rounding rule of the nested codes (None: the project default).
+        self.tread = default_tread() if tread is None else tread
         self.page_size = page_size
         self.page = page_size  # same attribute name as ArenaCache
         self.groups = {
@@ -216,7 +219,9 @@ class ReferenceCache:
         self.budget_bytes = budget_bytes
 
     def nested_codec(self, path: str, bits: int) -> Codec:
-        return BF16 if bits == 16 else NestedInt(f"i{bits}", bits, group=self.groups[path])
+        if bits == 16:
+            return BF16
+        return NestedInt(f"i{bits}", bits, group=self.groups[path], tread=self.tread)
 
     def page_bits(self, seq_id: int, layer: int, path: str) -> list[int]:
         """Bit width of every page of one sequence, layer and path."""

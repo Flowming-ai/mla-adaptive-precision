@@ -16,6 +16,7 @@ from mlakv.model.basis import load_basis
 from mlakv.model.loader import load_checkpoint
 from mlakv.model.transformer import MLATransformer
 from mlakv.policy.plan import CacheGeometry
+from mlakv.quant.codecs import default_tread
 from mlakv.utils.env import environment
 
 REPO = Path(__file__).resolve().parents[3]
@@ -103,6 +104,10 @@ def check_same_basis(table, model: MLATransformer) -> None:
     if measured != used:
         raise ValueError(f"the sensitivity table was measured with latent basis {measured}, "
                          f"the model uses {used}: calibrate again")
+    codes = "tread" if default_tread() else "rise"
+    if table.meta.get("codes", "rise") != codes:
+        raise ValueError(f"the sensitivity table was measured with {table.meta.get('codes', 'rise')} "
+                         f"codes, this run uses {codes} codes: calibrate again")
 
 
 def model_tag(model_dir: str | Path) -> str:
@@ -115,7 +120,7 @@ def geometry_of(config: MLAConfig, content_group: int = 64) -> CacheGeometry:
     for the content latent (the group is the whole latent, whatever its width)."""
     d_c, d_r = config.kv_lora_rank, config.qk_rope_head_dim
     group = d_c if content_group in (0, None) or content_group > d_c else content_group
-    return CacheGeometry(d_c, d_r, content_group=group, rope_group=min(64, d_r))
+    return CacheGeometry(d_c, d_r, content_group=group, rope_group=min(64, d_r), tread=default_tread())
 
 
 def write_rows(path: str | Path, rows: Iterable[dict], meta: dict | None = None) -> Path:
@@ -138,6 +143,7 @@ def write_rows(path: str | Path, rows: Iterable[dict], meta: dict | None = None)
     os.replace(tmp, path)
     info = environment()
     info.update(_RUN_CONTEXT)
+    info["codes"] = "tread" if default_tread() else "rise"
     info["meta"] = meta or {}
     path.with_name(path.stem + "_env.json").write_text(json.dumps(info, indent=2, default=str) + "\n")
     return path
