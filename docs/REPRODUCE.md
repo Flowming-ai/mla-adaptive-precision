@@ -113,7 +113,9 @@ A pipeline is a list of stages. Each stage has its own log file
 `logs/<job>/status.txt`. A stage that ended with exit code 0 leaves a marker in
 `done/<pipeline>/` and is skipped when the pipeline runs again, so a job that
 hit its time limit is simply resubmitted. The long experiments (serving,
-LongBench) additionally save after every run and continue from there.
+LongBench) additionally save after every run and continue from there. A stage
+is locked while a job runs it, so a second job submitted for the same pipeline
+works on the remaining stages instead of repeating one.
 
 ## 5. Data splits
 
