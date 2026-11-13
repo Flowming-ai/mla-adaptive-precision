@@ -9,7 +9,8 @@
 # A stage that finished with exit code 0 leaves a marker in done/<pipeline>/,
 # and is not run again: a job that is resubmitted after a time limit or a node
 # failure continues where the previous one stopped.  To repeat a stage, remove
-# its marker; FORCE=1 ignores all markers.
+# its marker; FORCE=1 ignores all markers.  ONLY="a b" restricts a run to the
+# named stages, so FORCE=1 ONLY="a" repeats stage a and nothing else.
 #
 # Two jobs may work on the same pipeline at the same time, for example a
 # second job submitted as a continuation of the first.  A stage is locked while
@@ -51,6 +52,9 @@ alive() {  # alive <job>: does that job (Slurm job id, or process id outside Slu
 
 stage() {  # stage <name> <command...>
     local name=$1; shift
+    if [ -n "$ONLY" ] && [[ " $ONLY " != *" $name "* ]]; then
+        return 0
+    fi
     if [ -z "$FORCE" ] && [ -e "$DONE/$name" ]; then
         echo "=== DONE  $name (finished earlier; remove $DONE/$name to repeat it)"
         return 0
@@ -100,6 +104,7 @@ after() {  # after <stage...>: succeeds only if those stages have finished
 finish() {  # summary; another pass over the unfinished stages if one is requested in time
     echo "=== pass $PASS finished $(date '+%F %T')"
     cat "$LOG/status.txt" 2> /dev/null
+    [ -n "$ONLY" ] && SKIPPED=""  # in a restricted run the inputs of the other stages do not matter
     if [ -z "$FAILED$SKIPPED$BUSY" ]; then
         echo "=== all stages finished"
         exit 0

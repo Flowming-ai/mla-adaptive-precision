@@ -90,10 +90,10 @@ written for this project. Files copied from elsewhere are only in
 
 | Script | Produces |
 |---|---|
-| `reference_check.py` | `results/reference_check_<model>.csv`: logits and losses of the released checkpoint in our implementation versus the reference implementation, on real text. |
+| `reference_check.py` | `results/reference_check_<model>.csv`: logits and losses of the released checkpoint on real text, compared with the reference implementation in float32: our model in float32 (decompressed and latent attention), our model in bfloat16, and the reference itself in bfloat16. |
 | `kernel_latency.py` | `results/kernel_latency_<gpu>_g<G>.csv`: read latency versus context, batch and precision. |
 | `conversion_cost.py` | `results/conversion_cost_<gpu>.csv`: cost of every demotion, kernel and host part. |
-| `e2e_decode.py` | `results/e2e_decode_<model>_<gpu>.csv`: full decode-step latency (median, 95th percentile) and the share of the cache read; optionally profiler traces of three decode steps in `results/traces/` (Chrome trace and per-operation summary). |
+| `e2e_decode.py` | `results/e2e_decode_<model>_<gpu>.csv`: full decode-step latency (median, 95th percentile), and in a second, synchronised timing the share of the cache read; optionally profiler traces of three decode steps in `results/traces/` (Chrome trace and per-operation summary), recorded after all timings. |
 | `calibrate.py` | `results/sensitivity_*.json`, `ladder_*.csv`, `additivity_*.csv`. |
 | `static_quality.py` | `results/static_quality_*.csv`: perplexity of every fixed configuration on WikiText-103 test. |
 | `longbench_eval.py` | `results/longbench_*.csv` and predictions; continues an interrupted run. |
@@ -108,7 +108,7 @@ written for this project. Files copied from elsewhere are only in
 | `check_checkpoint.py` | Compares the tensor names and shapes of a downloaded checkpoint with the model definition from the safetensors headers alone (no weights are loaded, no GPU). |
 | `prepare_data.py` | Downloads WikiText-103 and LongBench and writes the tokenised WikiText splits to `data/cache/`, so that the experiments run without network access. |
 | `train_small.py` | Trains the small MLA model on WikiText-103. |
-| `slurm/common.sh` | Shared part of the pipelines: environment, `stage` (own log, exit code recorded, marker when finished), `need` (skip a stage whose input is missing), `finish` (summary, optional further pass over unfinished stages). |
+| `slurm/common.sh` | Shared part of the pipelines: environment, `stage` (own log, exit code recorded, marker when finished, lock while it runs), `need` (skip a stage whose input is missing), `after` (skip a stage until another stage has finished), `finish` (summary, optional further pass over unfinished stages); `ONLY` and `FORCE` select and repeat single stages. |
 | `slurm/main.sh` | Main pipeline on DeepSeek-V2-Lite: tests, reference check, calibration, static quality, serving under four budget traces. |
 | `slurm/side.sh` | Second pipeline: kernel and conversion benchmarks, full decode step, LongBench with the chat model, training and evaluation of the small model. |
 | `slurm/smoke.sh` | Every script once with tiny settings; output in `results/smoke/`. |

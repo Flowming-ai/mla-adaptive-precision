@@ -240,9 +240,8 @@ def latent_attention(
     """
     if len(versions) > 1 and select is None:
         raise ValueError("a version selector is required when several versions are given")
-    B, Tq, H, d_c = q_c.shape
     work = _float_work_dtype(q_c.dtype)
-    if work == torch.float32 and q_c.is_cuda:
+    if work == torch.float32 and q_c.is_cuda and q_c.dtype in (torch.bfloat16, torch.float16):
         # Float32 matrix products on tensor cores ("TF32") round their *inputs*
         # to 11 significant bits and accumulate in float32.  Queries are
         # bfloat16 values (8 bits) and cache operands are bfloat16 or float16
@@ -250,6 +249,13 @@ def latent_attention(
         # value product the softmax weights are rounded to 11 bits, which is
         # precisely what the GPU kernels do (float16 weights).  The mode is
         # several times faster and is switched on for this function only.
+        #
+        # It is used only when the queries are half-precision values, which is
+        # the case in every experiment (the model runs in bfloat16).  A model
+        # run in float32 has float32 queries and operands; rounding those to
+        # 11 bits would be an approximation (with the released weights it put
+        # a mean logit difference of 8e-3 between this function and the
+        # reference implementation), so it gets ordinary float32 products.
         previous = torch.backends.cuda.matmul.allow_tf32
         torch.backends.cuda.matmul.allow_tf32 = True
         try:

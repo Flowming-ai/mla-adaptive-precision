@@ -115,7 +115,9 @@ A pipeline is a list of stages. Each stage has its own log file
 hit its time limit is simply resubmitted. The long experiments (serving,
 LongBench) additionally save after every run and continue from there. A stage
 is locked while a job runs it, so a second job submitted for the same pipeline
-works on the remaining stages instead of repeating one.
+works on the remaining stages instead of repeating one.  A single stage is
+repeated with `FORCE=1 ONLY="<stage>"` in the environment of the pipeline (for
+example after a correction to its script); the other stages are left alone.
 
 ## 5. Data splits
 

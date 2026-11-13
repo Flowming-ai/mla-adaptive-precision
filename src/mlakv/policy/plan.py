@@ -189,9 +189,14 @@ class SensitivityTable:
             {"layer": l, "path": p, "bits": b, "delta": d, "stderr": self.stderr.get((l, p, b))}
             for (l, p, b), d in sorted(self.delta.items())
         ]
-        Path(path).write_text(
+        # Written under a temporary name and renamed: a second job of the same
+        # pipeline may start reading the table the moment the file exists.
+        path = Path(path)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(
             json.dumps({"num_layers": self.num_layers, "meta": self.meta, "rows": rows}, indent=1)
         )
+        tmp.replace(path)
 
     @classmethod
     def load(cls, path: str | Path) -> SensitivityTable:

@@ -71,9 +71,11 @@ def load_reference_checkpoint(directory: str | Path, device: str | torch.device 
 
     This is the loading path a user of the original repository takes, so it is
     independent of our own loader and of its translation of parameter names.
-    ``float32`` is the default on purpose: the reference computes its rotary
-    tables in PyTorch's default dtype, which ``from_pretrained`` switches to the
-    requested one, so a bfloat16 load would also coarsen the position encoding.
+    ``float32`` is the default on purpose: it is the yardstick.  The reference
+    stores its rotary tables in PyTorch's default dtype, which
+    ``from_pretrained`` switches to the requested one, so a bfloat16 load also
+    rounds the position encoding to bfloat16 - the model as it is normally run,
+    which ``experiments/reference_check.py`` reports as a row of its own.
     """
     modeling, configuration = load_reference_module()
     config = configuration.DeepseekV2Config.from_pretrained(str(directory))
