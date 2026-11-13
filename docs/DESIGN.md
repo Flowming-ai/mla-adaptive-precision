@@ -125,14 +125,34 @@ that. Dividing every channel by its root-mean-square value makes the
 coordinates of a token alike and lowers the mean squared error fivefold - as
 much as the rotation does - but the loss stays at 0.12, while the mid-tread
 code of the third row has the mean squared error of the first row and loses
-0.002. Our reading: a mid-rise code turns a coordinate that is small against
-the range into plus or minus half a step, and a coordinate that has the same
-sign in most tokens then gets an error of the same sign in most tokens. An
-attention output is a weighted *mean* over tokens, so errors with zero mean
-average out and a common bias passes through to the residual stream
-unchanged. A zero level removes such a bias; so does mixing the coordinates.
-The study reports the bias of every candidate's error next to its size
-(`mean_relative_bias`) to test this reading.
+0.002. Nor is it a constant offset: the mean of the error over tokens is below
+0.03% of the energy of the latents for every candidate (`mean_relative_bias`
+in the study).
+
+`experiments/attention_shift.py` looks at one layer at a time, with exact and
+quantised tokens competing in the same softmax as they do in the cache. In the
+most affected layer of the small model, at 2 bits:
+
+| content latent stored as | attention KL | attention mass on quantised tokens | change of the layer output | same, exact weights |
+|---|---|---|---|---|
+| mid-rise, one scale per token | 0.56 | +0.10 | 4.60 | 1.68 |
+| mid-tread, one scale per token | 0.43 | -0.11 | 0.20 | 0.26 |
+| Hadamard rotation, then mid-rise | 0.09 | -0.00 | 0.13 | 0.11 |
+
+(output change: squared change of the attention output in the residual stream
+relative to its squared norm). The two codes without rotation disturb the
+attention distribution about equally; what separates them is the value path.
+A mid-rise code reads every coordinate that is small against the range back
+as plus or minus half a step - an error much larger than the coordinate, and
+as deterministic as the coordinate itself, so it does not average out over the
+tokens a head attends to. The layer output changes by more than its own norm
+even with the exact attention weights (1.68), and the noisy scores draw
+additional attention to the quantised tokens (+0.10), which makes it worse
+(4.60). A mid-tread code loses the small coordinates instead: the output
+changes six times less and attention recedes to the tokens that are still
+exact, which is the harmless direction. After the rotation every coordinate
+fills the range, the error is small against the coordinate, and both effects
+are gone.
 
 **The latent basis.** MLA touches a cached content latent only through two
 matrices: scores use `W_UK c`, the output is `W_UV sum_j a_j c_j`. For any
