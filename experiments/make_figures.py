@@ -508,7 +508,8 @@ def fig_overview() -> bool:
     # (a) pages of one sequence; the height of a page is its size in memory
     ax = axes[0]
     ax.set_title("(a) Paged latent cache", loc="left")
-    ax.text(0.2, 5.7, "one sequence: pages of 64 tokens, height = bytes", fontsize=5.8, color=GREY, va="center")
+    ax.text(0.2, 5.7, "one sequence: pages of 64 rotated latents, height = bytes", fontsize=5.8, color=GREY,
+            va="center")
     base, w, gap = 3.0, 0.78, 0.09
     pages = [("16", LIGHT)] + [("2", BLUE_DARK)] * 3 + [("4", BLUE)] * 2 + [("8", BLUE_LIGHT)] * 2 + [("16", LIGHT)] * 3
     height = {"16": 1.9, "8": 0.95, "4": 0.48, "2": 0.24}
@@ -534,7 +535,7 @@ def fig_overview() -> bool:
     ax.text(4.6, 1.27, "demote", ha="center", va="bottom", fontsize=5.8)
     box(ax, 5.5, 0.75, 1.75, 0.85, face=BLUE_LIGHT, text="8 bit")
     box(ax, 7.25, 0.75, 1.75, 0.85, face="white", edge=GREY, linestyle=(0, (2, 1.5)), text="freed", colour=GREY)
-    ax.text(0.2, 0.5, "in place: same address, the tail of the block is freed", fontsize=5.8, color=GREY, va="top")
+    ax.text(0.2, 0.5, "in place; freed tails are merged by compaction", fontsize=5.8, color=GREY, va="top")
 
     # (b) control: budget, usage, ladder
     ax = axes[1]
