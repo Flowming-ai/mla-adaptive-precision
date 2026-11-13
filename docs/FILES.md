@@ -102,6 +102,7 @@ written for this project. Files copied from elsewhere are only in
 | `longbench_eval.py` | `results/longbench_*.csv` and predictions; continues an interrupted run. |
 | `serving.py` | `results/serving_*.csv`, timelines and per-token data: the dynamic experiment; saves after every run and continues an interrupted experiment. |
 | `make_figures.py` | Every summary figure from the files above; it draws the system overview (a schematic) and a figure for each result file it finds (kernel latency and conversion cost per GPU, static quality per model, serving per model and budget trace). |
+| `make_tables.py` | Summary tables as LaTeX files in `results/tables/` (fixed plans and baselines, serving policies, LongBench-E by length), from the same result files. |
 
 ## `scripts/`
 

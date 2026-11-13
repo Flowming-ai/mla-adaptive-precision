@@ -1,10 +1,10 @@
 # Reproducing the results
 
-Every reported number comes from a CSV file in `results/`; every figure is
-drawn from those files by one command:
+Every reported number comes from a CSV file in `results/`; every figure
+and table is produced from those files by one command:
 
 ```bash
-make figures            # = uv run python experiments/make_figures.py
+make figures            # = experiments/make_figures.py (figures/) and experiments/make_tables.py (results/tables/)
 ```
 
 The rest of this document describes how the CSV files themselves are produced.

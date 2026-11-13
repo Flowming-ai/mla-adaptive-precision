@@ -313,7 +313,7 @@ def _valid(d: pd.DataFrame) -> pd.DataFrame:
 
 
 def fig_static_quality(model: str, group: int) -> bool:
-    """(a) loss increase versus cache bytes of all fixed configurations,
+    """(a) loss increase versus cache bytes of the fixed configurations,
     (b) measured sensitivity of every layer and path."""
     f = RESULTS / f"static_quality_{model}_g{group}.csv"
     sens_file = RESULTS / f"sensitivity_{model}_g{group}.json"
@@ -321,57 +321,69 @@ def fig_static_quality(model: str, group: int) -> bool:
         return False
     d = _valid(pd.read_csv(f)).set_index("config")
     full = d.loc["bf16", "bytes_per_token"]
-    fig, axes = plt.subplots(1, 2, figsize=(WIDE, 2.2), gridspec_kw={"wspace": 0.27, "width_ratios": [1.25, 1.0]})
+    fig, axes = plt.subplots(1, 2, figsize=(WIDE, 2.15), gridspec_kw={"wspace": 0.27, "width_ratios": [1.25, 1.0]})
 
     ax = axes[0]
 
-    def draw(names, label, colour, marker, line="-", hollow=False, annotate=False, size=3.4):
+    def draw(names, label, colour, marker, line="-", hollow=False, size=3.4, zorder=2):
         sub = d.loc[[n for n in names if n in d.index]].sort_values("bytes_per_token")
         if sub.empty:
-            return
+            return sub
         x = 100 * sub.bytes_per_token / full
         ax.errorbar(x, sub.dnll, yerr=sub.dnll_se, color=colour, marker=marker, linestyle=line,
                     markersize=size, markerfacecolor="white" if hollow else colour, capsize=1.5,
-                    elinewidth=0.6, linewidth=0.9 if line != "none" else 0, label=label)
-        if annotate:
-            for name, xi, yi in zip(sub.index, x, sub.dnll):
-                ax.annotate(name, (xi, yi), textcoords="offset points", xytext=(3, 3), fontsize=5.5, color=GREY)
+                    elinewidth=0.6, linewidth=0.9 if line != "none" else 0, label=label, zorder=zorder)
+        return sub
 
     names = list(d.index)
-    draw([n for n in names if d.family[n] == "uniform"], "uniform (same bits in every layer)", GREY, "o", annotate=True)
-    draw([n for n in names if n.startswith("opt@")], "static optimum (DP)", ORANGE, "s", line=(0, (3, 1.5)), hollow=True)
-    draw([n for n in names if n.startswith("joint-ladder@")], "ladder without a separate RoPE budget", BLUE_LIGHT, "v", line=(0, (1, 1)))
-    draw([n for n in names if n.startswith("ladder@")], "demotion ladder (ours)", BLUE, "o")
-    draw(["snapmla"], "SnapMLA format (FP8 content)", ORANGE, "*", line="none", size=5.5)
-    draw(["quantmla-rtn-C4R4", "quantmla-rtn-C2R4"], "QuantMLA quantiser (RTN)", ORANGE, "^", line="none")
+    uniform = draw([n for n in names if d.family[n] == "uniform"], "uniform", GREY, "o")
+    draw([n for n in names if n.startswith("opt@")], "static optimum", ORANGE, "s", line="none", hollow=True)
+    draw([n for n in names if n.startswith("ladder@")], "ladder (ours)", BLUE, "o", zorder=3)
+    draw(["snapmla"], "SnapMLA format", BLACK, "*", line="none", size=5.5)
+    draw(["quantmla-rtn-C4R4", "quantmla-rtn-C2R4"], "QuantMLA-RTN", BLACK, "^", line="none")
+    draw(["quarot-C4R4", "quarot-C2R4"], "QuaRot (QuantMLA's)", BLACK, "v", line="none", hollow=True)
+    # Name the uniform plans with equal or halved RoPE bits; the label goes above
+    # the point (the ladder runs below them).
+    for name, row in uniform.iterrows():
+        if name in ("C8R8", "C4R4", "C2R4", "C2R2"):
+            ax.annotate(name, (100 * row.bytes_per_token / full, row.dnll), textcoords="offset points",
+                        xytext=(0, 4), ha="center", fontsize=5.3, color=GREY)
     ax.axhline(0.0, color=BLACK, linewidth=0.5)
     ax.set_xscale("log")
     ticks = [12.5, 25, 50, 100]
     ax.set_xticks(ticks)
     ax.set_xticklabels([f"{t:g}%" for t in ticks])
+    ax.set_xlim(11.5, 108)
     ax.minorticks_off()
-    top = max(d.dnll.max(), 1e-3)
+    shown = d.dnll[[n for n in names if d.family[n] in ("uniform", "layerwise", "baseline")
+                    and not n.endswith(("-noprotect", "-ourbasis"))]]
     ax.set_yscale("symlog", linthresh=1e-3, linscale=0.6)
-    ax.set_ylim(-1e-3, top * 1.6)
+    ax.set_ylim(-1e-3, max(shown.max(), 1e-3) * 12)  # head room for the legend
     ax.set_xlabel("cache bytes per token, relative to bfloat16")
     ax.set_ylabel("loss increase (nats per token)")
     ax.grid(True, which="major")
-    ax.legend(loc="upper right", handlelength=2.0, labelspacing=0.25, borderaxespad=0.2)
-    panel(ax, "a", "Fixed configurations, WikiText-103 test")
+    ax.legend(loc="upper right", ncol=2, handlelength=1.6, labelspacing=0.25, columnspacing=1.0,
+              borderaxespad=0.2)
+    panel(ax, "a", "Fixed plans, WikiText-103 test")
 
     ax = axes[1]
     table = pd.DataFrame(json.loads(sens_file.read_text())["rows"])
     floor = 1e-5
-    for path, colour, name in (("c", BLUE, "content latent"), ("r", BLACK, "RoPE key")):
+    for path, colour, name in (("c", BLUE, "content"), ("r", BLACK, "RoPE key")):
         for bits, line, marker in ((4, "-", "o"), (2, (0, (3, 1.5)), "^")):
             sub = table[(table.path == path) & (table.bits == bits)].sort_values("layer")
             ax.plot(sub.layer, sub.delta.clip(lower=floor), color=colour, linestyle=line, marker=marker,
                     markersize=2.6, label=f"{name}, {bits} bits")
     ax.set_yscale("log")
+    low_bits = table[table.bits <= 4]
+    ax.set_ylim(floor * 0.6, max(low_bits.delta.max(), 1e-3) * 40)  # head room for the legend
+    layers = sorted(table.layer.unique())
+    ax.set_xticks(layers[:: max(1, len(layers) // 9)])
     ax.set_xlabel("layer")
     ax.set_ylabel("loss increase when only this\nlayer and path are lowered")
     ax.grid(True, which="major")
-    ax.legend(loc="best", ncol=2, handlelength=2.0, labelspacing=0.25, columnspacing=1.0)
+    ax.legend(loc="upper center", ncol=2, handlelength=2.0, labelspacing=0.25, columnspacing=1.0,
+              borderaxespad=0.2)
     panel(ax, "b", "Sensitivity by layer and path")
     save(fig, f"static_quality_{model}_g{group}")
     return True
@@ -423,7 +435,7 @@ def fig_serving(model: str, trace: str) -> bool:
     ax.set_ylabel("cache memory (GiB)")
     ax.legend(loc="upper center", bbox_to_anchor=(0.5, 1.0), ncol=2, handlelength=1.6, labelspacing=0.2,
               columnspacing=1.0, borderaxespad=0.1)
-    ax.set_ylim(0, 1.45 * float(one.budget.max()) / 2**30)
+    ax.set_ylim(0, 1.6 * float(one.budget.max()) / 2**30)  # head room for the legend
     panel(ax, "a", f"Memory and budget, seed {seed}")
 
     # (b) tail latency against quality, mean and spread over seeds
@@ -439,8 +451,8 @@ def fig_serving(model: str, trace: str) -> bool:
         ax.errorbar(row.dnll, row.e2e, yerr=row.e2e_sd, color=colour, marker=marker, markersize=4,
                     markerfacecolor=colour if filled else "white", capsize=1.5, elinewidth=0.6,
                     linestyle="none", label=label)
-    ax.set_xlabel("loss increase over the exact cache (nats per token)")
-    ax.set_ylabel("request latency, 95th percentile (s)")
+    ax.set_xlabel("loss increase (nats per token)")
+    ax.set_ylabel("request latency, p95 (s)")
     ax.grid(True, which="major")
     ax.set_ylim(bottom=0)
     panel(ax, "b", "Tail latency versus quality")
@@ -461,7 +473,7 @@ def fig_serving(model: str, trace: str) -> bool:
     ax.set_xticklabels([POLICY_STYLE[p][0].split(" (")[0].replace("static optimum at C4R4 bytes", "static opt.")
                         .replace("adaptive, floor ", "adapt. ").replace("static ", "") for p in shown],
                        rotation=40, ha="right", rotation_mode="anchor")
-    ax.set_ylabel("time to first token,\n95th percentile (s)")
+    ax.set_ylabel("time to first token, p95 (s)")
     ax.set_ylim(0, 1.18 * float((stats.ttft + stats.ttft_sd).max()))
     panel(ax, "c", "Queueing (numbers: pre-emptions)")
     save(fig, f"serving_{model}_{trace}")
