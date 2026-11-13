@@ -1,7 +1,7 @@
 #!/bin/bash
 # Second pipeline, independent of the main one: benchmarks on this GPU, the
 # small model (trained here, then taken through the whole method), LongBench.
-GENERATION=2  # the cache entries are kept in a latent basis from here on (scripts/fit_basis.py)
+GENERATION=3  # latent basis for both paths (scripts/fit_basis.py); earlier generations: none, content only
 source "$(dirname "$0")/common.sh"
 
 # The stages are inside a function because bash reads a script while it runs
@@ -14,7 +14,7 @@ pipeline() {
     SMALL=models/mla-small
     # The storage format: the same choices as in main.sh.
     export MLAKV_CODES=rise
-    BASIS_OPTS="--content hadamard"
+    BASIS_OPTS="--content hadamard --rope hadamard"
     G=0; N=512
 
     # Read latency of the kernels and cost of demotion (synthetic cache, one layer).
@@ -44,6 +44,9 @@ pipeline() {
     # Training does not involve the cache: a checkpoint trained by the first
     # generation of this pipeline is kept.
     [ -e "$ROOT/done/side/train_small" ] && touch "$DONE/train_small"
+    for S in kernels_g512 kernels_g64 conversion; do  # nor do the synthetic benchmarks of this generation's kernels
+        [ -e "$ROOT/done/side.2/$S" ] && touch "$DONE/$S"
+    done
     stage train_small    $PY scripts/train_small.py --tokenizer $LITE --out $SMALL --length 4096 --batch 8 --steps 12000
     SS=results/sensitivity_mla-small_g$([ $G = 0 ] && echo 128 || echo $G).json
     after train_small && stage basis_small   $PY scripts/fit_basis.py --model $SMALL $BASIS_OPTS

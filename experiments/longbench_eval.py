@@ -74,7 +74,8 @@ def main() -> None:
     check_same_basis(table, model)
     configs = build_configs(cfg.num_hidden_layers, geometry, table, recent_pages=args.recent_pages,
                             sink_pages=args.sink_pages, page_size=args.page_size,
-                            names=args.configs, z=args.z, bases=model.latent_basis)
+                            names=args.configs, z=args.z, bases=model.latent_basis,
+                            gains=[b.self_attn.kv_a_layernorm.weight for b in model.layers])
     newline_ids = set(tokenizer.encode("\n"))  # first-line tasks stop at a line break
 
     samples = []

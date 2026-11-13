@@ -3,8 +3,8 @@
 The basis only changes which numbers are stored (and therefore quantised).
 These tests establish, in float64, that
 
-1. with any invertible content transform and any positive scaling of the RoPE
-   planes the latent path still equals the decompressed reference path;
+1. with any invertible transform of the content latent and of the rotated RoPE
+   key the latent path still equals the decompressed reference path;
 2. decoding token by token through a cache gives the same logits as before,
    while the cache really holds the transformed entries;
 3. a codec wrapped with :class:`~mlakv.quant.codecs.InBasis` applied to the
@@ -39,14 +39,14 @@ def _ids(config, length=48, seed=0):
 
 
 def _random_bases(config, seed=0):
-    """Well-conditioned random transforms (not orthogonal) and random plane scales."""
+    """Well-conditioned random transforms (not orthogonal) for both paths."""
     g = torch.Generator().manual_seed(seed)
     d_c, d_r = config.kv_lora_rank, config.qk_rope_head_dim
     bases = []
     for _ in range(config.num_hidden_layers):
         t = torch.eye(d_c, dtype=torch.float64) + 0.3 * torch.randn(d_c, d_c, generator=g, dtype=torch.float64)
-        plane = torch.rand(d_r // 2, generator=g, dtype=torch.float64) * 3 + 0.2
-        bases.append(LayerBasis(t, torch.linalg.inv(t), torch.cat([plane, plane])))
+        r = torch.eye(d_r, dtype=torch.float64) + 0.3 * torch.randn(d_r, d_r, generator=g, dtype=torch.float64)
+        bases.append(LayerBasis(t, torch.linalg.inv(t), r, torch.linalg.inv(r)))
     return bases
 
 
@@ -96,7 +96,7 @@ def test_cache_holds_transformed_entries_and_decodes_the_same(with_basis):
         pieces.append(model.step(ids[:, t : t + 1], pos[:, t : t + 1], cache))
     assert torch.allclose(torch.cat(pieces, dim=1), full, rtol=TOL, atol=TOL)
 
-    # What the cache stores is T c and k / s of the reference latents.
+    # What the cache stores is T c and T_r k of the reference latents.
     model.set_latent_basis(None)
     try:
         x = model.layers[0].input_layernorm(model.embed_tokens(ids))
@@ -105,7 +105,7 @@ def test_cache_holds_transformed_entries_and_decodes_the_same(with_basis):
         model.set_latent_basis(bases)
     stored = cache._seqs[0].layers[0].exact
     assert torch.allclose(stored["c"][:T], raw.c[0] @ bases[0].content.T, rtol=TOL, atol=TOL)
-    assert torch.allclose(stored["r"][:T], raw.k_r[0] / bases[0].rope_scale, rtol=TOL, atol=TOL)
+    assert torch.allclose(stored["r"][:T], raw.k_r[0] @ bases[0].rope.T, rtol=TOL, atol=TOL)
 
 
 def test_codec_in_the_reference_basis(with_basis):
@@ -115,7 +115,7 @@ def test_codec_in_the_reference_basis(with_basis):
     wrapped = [
         StaticReadSpec(
             content=InBasis.undoing(AffineInt("a4", 4), b.content, b.content_inv),
-            rope=InBasis.undoing(I4, torch.diag(1.0 / b.rope_scale), torch.diag(b.rope_scale)),
+            rope=InBasis.undoing(I4, b.rope, b.rope_inv),
             window=4,
         )
         for b in bases
@@ -142,13 +142,14 @@ def test_fitted_basis_and_file_round_trip(tiny_model, tmp_path):
     for (c2, r2), basis in zip(moments, bases):
         assert torch.allclose(basis.content @ basis.content_inv, torch.eye(d_c, dtype=torch.float64), atol=1e-9)
         half = r2.numel() // 2
-        assert torch.allclose(basis.rope_scale[:half], basis.rope_scale[half:])  # one factor per plane
-        assert torch.allclose(basis.rope_scale[:half] ** 2, (r2[:half] + r2[half:]) / 2)
+        scale = torch.diag(basis.rope_inv)  # rope="eq": T_r = diag(1 / s) with one factor per plane
+        assert torch.allclose(scale[:half], scale[half:])
+        assert torch.allclose(scale[:half] ** 2, (r2[:half] + r2[half:]) / 2)
     assert meta["content"] == "eqhad" and meta["tokens"] == ids.numel()
     save_basis(tmp_path, bases, meta)
     loaded, loaded_meta = load_basis(tmp_path)
     assert loaded_meta == meta
-    assert all(torch.equal(a.content, b.content) and torch.equal(a.rope_scale, b.rope_scale)
+    assert all(torch.equal(a.content, b.content) and torch.equal(a.rope, b.rope)
                for a, b in zip(bases, loaded))
     assert load_basis(tmp_path / "missing") is None
     # equalised channels have unit mean square in the new basis (before the rotation)
@@ -156,3 +157,10 @@ def test_fitted_basis_and_file_round_trip(tiny_model, tmp_path):
     assert torch.allclose(torch.diag(eq[0].content) ** 2 * moments[0][0], torch.ones(d_c, dtype=torch.float64))
     with pytest.raises(ValueError):
         make_basis(tiny_model, None, content="eq")
+    # the data-free default: rotations of both paths, and the gain-free variant of the content rotation
+    for content in ("hadamard", "nhad"):
+        free, _ = make_basis(tiny_model, content=content, rope="hadamard", seed=2)
+        d_r = tiny_model.config.qk_rope_head_dim
+        assert torch.allclose(free[0].rope @ free[0].rope.T, torch.eye(d_r, dtype=torch.float64), atol=1e-12)
+        assert torch.allclose(free[0].content @ free[0].content_inv, torch.eye(d_c, dtype=torch.float64), atol=1e-9)
+        assert not torch.equal(free[0].rope, free[1].rope)  # every layer has its own rotation

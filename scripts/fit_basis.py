@@ -7,8 +7,8 @@ This script builds the per-layer bases and writes them to
 checkpoint uses the basis, and records it in the metadata of its results;
 ``MLAKV_NO_BASIS=1`` in the environment makes an experiment ignore the file.
 
-The default is a randomised Hadamard rotation of the content latent, which
-needs no data.  The data-dependent choices (``eq``, ``eqhad`` for the content
+The default is a randomised Hadamard rotation of the content latent and of the
+rotated RoPE key, which needs no data.  The data-dependent choices (``eq``, ``eqhad`` for the content
 latent, ``eq`` for the RoPE key) take their statistics from the WikiText-103
 training split - the same text the sensitivity calibration uses, and nothing
 that is evaluated.
@@ -30,8 +30,8 @@ from mlakv.utils.run import load_model
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("--model", required=True)
-    ap.add_argument("--content", default="hadamard", choices=["none", "hadamard", "eq", "eqhad"])
-    ap.add_argument("--rope", default="none", choices=["none", "eq"])
+    ap.add_argument("--content", default="hadamard", choices=["none", "hadamard", "nhad", "eq", "eqhad"])
+    ap.add_argument("--rope", default="hadamard", choices=["none", "hadamard", "eq"])
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--windows", type=int, default=8, help="calibration windows (data-dependent bases only)")
     ap.add_argument("--length", type=int, default=2048)

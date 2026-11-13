@@ -42,9 +42,9 @@ What we changed relative to the reference, and why
   and kernels never need to know it.
 * Optionally the cache entries are kept in another basis
   (:mod:`mlakv.model.basis`): the content latent as ``T c`` with ``T^-1`` folded
-  into ``W_UK`` and ``W_UV``, the RoPE key divided by one factor per rotation
-  plane with the factor folded into the query.  Attention scores and outputs
-  are the same; only the numbers a quantiser sees change.
+  into ``W_UK`` and ``W_UV``, the rotated RoPE key as ``T_r k`` with the rotated
+  query multiplied by ``T_r^-1``.  Attention scores and outputs are the same;
+  only the numbers a quantiser sees change.
 """
 
 from __future__ import annotations
@@ -125,7 +125,8 @@ class MLAAttention(nn.Module):
         self._basis_t: torch.Tensor | None = None  # T, [d_c, d_c]
         self._w_uk_basis: torch.Tensor | None = None  # W_UK T^-1, [H, d_n, d_c]
         self._w_uv_basis: torch.Tensor | None = None  # W_UV T^-1, [H, d_v, d_c]
-        self._rope_scale: torch.Tensor | None = None  # s, [d_r]
+        self._rope_t: torch.Tensor | None = None  # T_r, [d_r, d_r]
+        self._rope_t_inv: torch.Tensor | None = None  # T_r^-1, [d_r, d_r]
 
     # ------------------------------------------------------------------
     # Views of the up-projection used by the absorbed form
@@ -152,7 +153,7 @@ class MLAAttention(nn.Module):
         bfloat16 without rounding every entry, which would change the model.
         Call again after the weights have changed or moved to another device.
         """
-        self._basis_t = self._w_uk_basis = self._w_uv_basis = self._rope_scale = None
+        self._basis_t = self._w_uk_basis = self._w_uv_basis = self._rope_t = self._rope_t_inv = None
         if basis is None:
             return
         weight = self.kv_b_proj.weight
@@ -162,8 +163,9 @@ class MLAAttention(nn.Module):
             self._basis_t = basis.content.to(weight.device, work)
             self._w_uk_basis = self.w_uk.to(work) @ t_inv
             self._w_uv_basis = self.w_uv.to(work) @ t_inv
-        if basis.rope_scale is not None:
-            self._rope_scale = basis.rope_scale.to(weight.device, work)
+        if basis.rope is not None:
+            self._rope_t = basis.rope.to(weight.device, work)
+            self._rope_t_inv = basis.rope_inv.to(weight.device, work)
 
     # ------------------------------------------------------------------
     # Shared front end: hidden states -> queries and cache entries
@@ -210,12 +212,12 @@ class MLAAttention(nn.Module):
             work = self._w_uk_basis.dtype
             q_c = torch.einsum("...hn,hnc->...hc", q_nope.to(work), self._w_uk_basis)
             c = (c.to(work) @ self._basis_t.T).to(x.dtype)
-        if self._rope_scale is not None:
-            # Scaling a rotation plane commutes with the rotation, so it can be
-            # applied to the rotated key and undone on the rotated query.
-            work = self._rope_scale.dtype
-            k_rope = (k_rope.to(work) / self._rope_scale).to(x.dtype)
-            q_rope = q_rope.to(work) * self._rope_scale
+        if self._rope_t is not None:
+            # Both are already rotated by the position encoding: the key becomes
+            # T_r k and the query q T_r^-1, which leaves q k^T as it was.
+            work = self._rope_t.dtype
+            k_rope = (k_rope.to(work) @ self._rope_t.T).to(x.dtype)
+            q_rope = q_rope.to(work) @ self._rope_t_inv
         return MLAProjections(
             q_c=(q_c * self.tau).to(x.dtype), q_r=(q_rope * self.tau).to(x.dtype), c=c, k_r=k_rope
         )

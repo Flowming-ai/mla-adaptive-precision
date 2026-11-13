@@ -8,10 +8,16 @@ A candidate is a codec for one path of one layer, given by a short name:
     ``affine`` (the quantiser of QuantMLA); group: coordinates per scale
     (``g512`` stands for one scale per token whatever the width of the
     latent); basis: ``eq`` (every channel divided by its root-mean-square
-    value), ``had`` (randomised Hadamard rotation) or ``eqhad``.
-``R:<rule><bits>[.g<group>][.eq]``  for the RoPE key
+    value), ``had`` (randomised Hadamard rotation), ``eqhad`` (both) or
+    ``nhad`` (the rotation applied to the latent *before* the gain of its
+    RMSNorm, i.e. to the normalised vector).  ``nhad`` is the form that can be
+    fused into the weights without any work at run time, and the form of the
+    QuaRot adaptation that QuantMLA compares with; ``had`` rotates the latent
+    the attention actually consumes and needs one product per cached token.
+``R:<rule><bits>[.g<group>][.eq|.had]``  for the RoPE key
     the default group is the whole key; ``eq`` divides every rotation plane by
-    its root-mean-square value.
+    its root-mean-square value, ``had`` applies a randomised Hadamard rotation
+    to the key after the position encoding has rotated it.
 
 ``experiments/codec_study.py`` measures what each candidate costs,
 ``experiments/attention_shift.py`` what it does to the attention of a layer.
@@ -73,11 +79,13 @@ def base_codec(rule: str, bits: int, group: int) -> Codec:
     raise ValueError(rule)
 
 
-def content_codec(name: str, rms: torch.Tensor, rotation: torch.Tensor) -> Codec:
+def content_codec(name: str, rms: torch.Tensor, rotation: torch.Tensor,
+                  gain: torch.Tensor | None = None) -> Codec:
     """Codec of one layer for a content candidate such as ``tread4.g512.had``.
 
-    ``rms [d_c]`` are the root-mean-square values of the channels and
-    ``rotation [d_c, d_c]`` the Hadamard rotation of the layer; they are used
+    ``rms [d_c]`` are the root-mean-square values of the channels,
+    ``rotation [d_c, d_c]`` the Hadamard rotation of the layer and ``gain
+    [d_c]`` the weight of the RMSNorm that produces the latent; they are used
     by the candidates that name a basis.
     """
     parts = name.split(".")
@@ -92,21 +100,26 @@ def content_codec(name: str, rms: torch.Tensor, rotation: torch.Tensor) -> Codec
         fwd, inv = rotation, rotation.T
     elif basis == "eqhad":
         fwd, inv = rotation @ torch.diag(1.0 / rms), torch.diag(rms) @ rotation.T
+    elif basis == "nhad":
+        fwd, inv = rotation @ torch.diag(1.0 / gain), torch.diag(gain) @ rotation.T
     else:
         raise ValueError(basis)
     return InBasis(name, bits, inner, fwd, inv)
 
 
-def rope_codec(name: str, plane_rms: torch.Tensor, d_r: int) -> Codec:
-    """Codec of one layer for a RoPE candidate such as ``R:tread4.eq`` or ``R:arise4.g16``.
+def rope_codec(name: str, plane_rms: torch.Tensor, d_r: int, rotation: torch.Tensor | None = None) -> Codec:
+    """Codec of one layer for a RoPE candidate such as ``R:tread4.eq`` or ``R:rise4.had``.
 
     ``plane_rms [d_r / 2]`` are the root-mean-square values of the rotation
-    planes (plane ``i`` consists of the coordinates ``i`` and ``i + d_r / 2``).
+    planes (plane ``i`` consists of the coordinates ``i`` and ``i + d_r / 2``),
+    ``rotation [d_r, d_r]`` the Hadamard rotation of the layer's RoPE key.
     """
     parts = name[2:].split(".")
     rule, bits = _rule_and_bits(parts[0])
     group = next((int(x[1:]) for x in parts[1:] if x.startswith("g")), d_r)
     inner = base_codec(rule, bits, min(group, d_r))
+    if "had" in parts[1:]:
+        return InBasis(name, bits, inner, rotation, rotation.T)
     if "eq" not in parts[1:]:
         return inner
     scale = torch.cat([plane_rms, plane_rms])
@@ -125,9 +138,11 @@ CONTENT = [f"{rule}{bits}.g{group}{basis}"
                ("rise", 512, ""), ("rise", 64, ""), ("tread", 512, ""), ("tread", 64, ""),
                ("affine", 64, ""), ("rise", 512, ".eq"), ("tread", 512, ".eq"),
                ("rise", 512, ".had"), ("rise", 64, ".had"), ("tread", 512, ".had"),
-               ("tread", 64, ".had"), ("rise", 512, ".eqhad"))]
+               ("tread", 64, ".had"), ("rise", 512, ".eqhad"), ("rise", 512, ".nhad"),
+               ("affine", 64, ".had"), ("affine", 64, ".nhad"))]
 CONTENT += ["tread8.g512", "rise8.g512.had"]
 #: The RoPE candidates of the study.
 ROPE = [f"R:{rule}{bits}{rest}" for bits in (4, 2)
         for rule, rest in (("rise", ""), ("tread", ""), ("affine", ""), ("rise", ".eq"), ("tread", ".eq"),
-                           ("arise", ""), ("rise", ".g16"), ("tread", ".g16"), ("arise", ".g16"))]
+                           ("arise", ""), ("rise", ".g16"), ("tread", ".g16"), ("arise", ".g16"),
+                           ("rise", ".had"), ("tread", ".had"), ("affine", ".had"), ("rise", ".g16.had"))]
