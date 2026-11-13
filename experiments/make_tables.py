@@ -5,6 +5,7 @@ that no number in a table is typed by hand:
 
 ``paper/tables/static_<model>.tex``     loss and size of the fixed plans and baselines
 ``paper/tables/serving_<model>_<trace>.tex``  latency, pre-emptions and loss per policy
+``paper/tables/serving_<model>_depths.tex``   the same for two depths of the budget dips, side by side
 ``paper/tables/longbench_<model>.tex``  LongBench-E scores by context-length bucket
 
 Run ``python experiments/make_tables.py`` (or ``make figures``); a table whose
@@ -122,6 +123,40 @@ def table_serving(model: str, trace: str, tag: str = "") -> bool:
     return True
 
 
+def table_serving_depths(model: str, low_tag: str = "_low0.2") -> bool:
+    """Policies under the dips trace at its default depth and at a deeper one, side by side."""
+    files = [RESULTS / f"serving_{model}_dips.csv", RESULTS / f"serving_{model}_dips{low_tag}.csv"]
+    if not all(f.exists() for f in files):
+        return False
+    stats, lows = [], []
+    for f in files:
+        d = pd.read_csv(f)
+        if "error" in d.columns:
+            d = d[d.error.isna()]
+        if d.empty:
+            return False
+        lows.append(float(d.budget_low_gib.iloc[0] / d.budget_high_gib.iloc[0]))
+        stats.append(d.groupby("policy").agg(ttft=("ttft_p95", "mean"), pre=("preemptions", "mean"),
+                                             loss=("dnll_vs_bf16", "mean")))
+    head = " & ".join(f"\\multicolumn{{3}}{{c}}{{budget dips to {100 * low:.0f}\\%}}" for low in lows)
+    lines = ["% written by experiments/make_tables.py from " + " and ".join(f.name for f in files),
+             "\\begin{tabular}{@{}lrrrrrr@{}}", "\\toprule",
+             f" & {head} \\\\", "\\cmidrule(lr){2-4}\\cmidrule(l){5-7}",
+             "Policy & TTFT & pre- & $\\Delta$NLL & TTFT & pre- & $\\Delta$NLL \\\\",
+             " & p95 (s) & empt. & & p95 (s) & empt. & \\\\", "\\midrule"]
+    for policy, label in SERVING_ROWS:
+        if not all(policy in t.index for t in stats):
+            continue
+        cells = []
+        for t in stats:
+            r = t.loc[policy]
+            cells += [f"{r.ttft:.1f}", f"{r.pre:.0f}", "--" if policy == "bf16" else _loss(r.loss)]
+        lines.append(f"{label} & " + " & ".join(cells) + " \\\\")
+    lines += ["\\bottomrule", "\\end{tabular}"]
+    write(f"serving_{model}_depths.tex", lines)
+    return True
+
+
 def table_longbench(model: str, group: int) -> bool:
     f = RESULTS / f"longbench_{model}_g{group}.csv"
     if not f.exists():
@@ -165,6 +200,8 @@ def main() -> None:
         jobs[f"serving_{model}_{trace}"] = lambda m=model, t=trace: table_serving(m, t)
     for model, trace, tag in _tags(r"serving_(.+)_(dips)(_low[0-9.]+)\.csv"):
         jobs[f"serving_{model}_{trace}{tag}"] = lambda m=model, t=trace, g=tag: table_serving(m, t, g)
+    for (model,) in _tags(r"serving_(.+)_dips_low0\.2\.csv"):
+        jobs[f"serving_{model}_depths"] = lambda m=model: table_serving_depths(m)
     for model, group in _tags(r"longbench_(.+)_g(\d+)\.csv"):
         jobs[f"longbench_{model}_g{group}"] = lambda m=model, g=int(group): table_longbench(m, g)
     if not jobs:
