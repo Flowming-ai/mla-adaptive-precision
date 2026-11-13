@@ -1,0 +1,50 @@
+[project]
+name = "mlakv"
+version = "0.1.0"
+description = "Adaptive precision for the Multi-head Latent Attention (MLA) latent KV cache"
+readme = "README.md"
+requires-python = ">=3.11,<3.13"
+license = { text = "MIT" }
+dependencies = [
+    # Core numerics. Triton is pulled in by the Linux wheels of torch and is
+    # used for the GPU decode / re-quantization kernels.
+    "torch>=2.7",
+    "numpy>=1.26",
+    "safetensors>=0.4",
+    # Tokenizer + checkpoint download only; the model code itself is ours.
+    "transformers>=4.44,<5",
+    "huggingface_hub>=0.24",
+    "tokenizers>=0.19",
+    # Data, tables, figures.
+    "datasets>=2.20",
+    "pandas>=2.1",
+    "matplotlib>=3.8",
+    "pyyaml>=6.0",
+    "tqdm>=4.66",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mlakv"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = [
+    "gpu: test needs a CUDA device (skipped automatically when none is present)",
+    "slow: long-running test, deselected by default with -m 'not slow'",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = ["third_party"]
