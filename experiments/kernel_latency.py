@@ -8,15 +8,14 @@ Example (writes ``results/kernel_latency_<gpu>.csv`` and ``..._env.json``)::
 from __future__ import annotations
 
 import argparse
-import csv
 from pathlib import Path
 
 import torch
 
 from mlakv.bench.kernel_latency import measure_dense_torch, measure_read, one_layer_config
 from mlakv.config import deepseek_v2_lite
-from mlakv.utils.env import gpu_tag, write_environment
-from mlakv.utils.run import RESULTS
+from mlakv.utils.env import gpu_tag
+from mlakv.utils.run import RESULTS, write_rows
 
 # (content bits, RoPE bits).  (8, 16) has the byte count of SnapMLA's layout
 # (8-bit content, bfloat16 RoPE key); (4, 4) that of QuantMLA's C4R4.
@@ -46,7 +45,6 @@ def main() -> None:
     config = one_layer_config(deepseek_v2_lite())
     out = args.out or RESULTS / f"kernel_latency_{gpu_tag()}{args.tag}.csv"
     out.parent.mkdir(parents=True, exist_ok=True)
-    write_environment(out.with_name(out.stem + "_env.json"))
     free_gib = torch.cuda.mem_get_info()[0] / 2**30
     limit = args.max_cache_gib if args.max_cache_gib is not None else 0.4 * free_gib
 
@@ -72,10 +70,9 @@ def main() -> None:
                       f"{res.median_ms:8.3f} ms   {res.gb_per_s:7.1f} GB/s   "
                       f"[{res.p05_ms:.3f}, {res.p95_ms:.3f}]")
     fields = sorted({k for row in rows for k in row}, key=lambda k: (k != "kernel", k))
-    with out.open("w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fields)
-        writer.writeheader()
-        writer.writerows(rows)
+    # Same column order for every row; the environment (with the rounding rule
+    # of the codes) goes next to the file like for every other experiment.
+    write_rows(out, [{k: row.get(k, "") for k in fields} for row in rows], vars(args))
     print(f"wrote {out}")
 
 

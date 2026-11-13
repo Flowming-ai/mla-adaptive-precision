@@ -144,6 +144,43 @@ def fig_kernel_latency(gpu: str = "rtx5060ti") -> bool:
     return True
 
 
+GPU_NAMES = {"rtx5060ti": "RTX 5060 Ti (448 GB/s)", "h200": "H200 (4.8 TB/s)"}
+
+
+def fig_kernel_gpus() -> bool:
+    """Read latency relative to the exact cache on every GPU that was measured (one scale per token)."""
+    gpus = [g for g in GPU_NAMES if (RESULTS / f"kernel_latency_{g}_g512.csv").exists()]
+    if len(gpus) < 2:
+        return False
+    fig, axes = plt.subplots(1, len(gpus), figsize=(COL, 1.65), sharey=True, gridspec_kw={"wspace": 0.12})
+    for ax, gpu, letter in zip(axes, gpus, "ab"):
+        d = pd.read_csv(RESULTS / f"kernel_latency_{gpu}_g512.csv")
+        d = d[d.kernel == "ours"]
+        base = d[(d.c_bits == 16) & (d.r_bits == 16)].set_index(["batch", "context"]).median_ms
+        for (c, r), (label, colour, marker) in list(PAIR_STYLE.items())[1:]:
+            sub = d[(d.c_bits == c) & (d.r_bits == r)]
+            pts = (sub.set_index(["batch", "context"]).median_ms / base).dropna().reset_index()
+            pts["total"] = pts.batch * pts.context
+            pts = pts.groupby("total").median_ms.median().reset_index()  # same size, other shape
+            ax.plot(pts.total, pts.median_ms, color=colour, marker=marker, markersize=2.4,
+                    label=f"{c} / {r}")
+        ax.axhline(1.0, color=BLACK, linewidth=0.6, linestyle=(0, (3, 2)))
+        ax.set_xscale("log", base=2)
+        totals = [2**k for k in range(10, 23, 3)]
+        ax.set_xticks(totals)
+        ax.set_xticklabels([f"{t // 1024}K" if t < 2**20 else f"{t // 2**20}M" for t in totals])
+        ax.minorticks_off()
+        ax.set_ylim(0.5, 2.0)
+        ax.set_xlabel("cached tokens in the batch")
+        ax.grid(True, which="major")
+        panel(ax, letter, GPU_NAMES[gpu])
+    axes[0].set_ylabel("read latency / exact cache")
+    axes[0].legend(loc="upper right", handlelength=1.4, labelspacing=0.25, borderaxespad=0.1,
+                   title="content / RoPE bits", title_fontsize=6)
+    save(fig, "kernel_latency_gpus")
+    return True
+
+
 # ----------------------------------------------------------------------
 # Figure: cost of in-place demotion
 # ----------------------------------------------------------------------
@@ -532,7 +569,7 @@ def _tags(pattern: str) -> list[tuple[str, ...]]:
 
 
 def all_figures() -> dict:
-    figures = {"overview": fig_overview}
+    figures = {"overview": fig_overview, "kernel_latency_gpus": fig_kernel_gpus}
     for (gpu,) in _tags(r"kernel_latency_(.+)_g512\.csv"):
         figures[f"kernel_latency_{gpu}"] = lambda gpu=gpu: fig_kernel_latency(gpu)
     for (gpu,) in _tags(r"conversion_cost_(.+)\.csv"):
