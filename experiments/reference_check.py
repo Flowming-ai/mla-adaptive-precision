@@ -4,22 +4,35 @@ The unit tests prove that our model equals the Hugging Face reference code for
 a miniature model with random weights.  This script repeats the comparison
 where it matters: with the released weights, on real text, on the GPU.
 
-Both models are run in float32 on the same windows of the WikiText-103 test
-split:
+The yardstick is the reference class of ``third_party/deepseek_v2`` in
+float32, loaded with its own ``from_pretrained`` (so independent of our
+loader).  Four runs on the same windows of the WikiText-103 test split are
+compared with it, one row each:
 
-* the reference class of ``third_party/deepseek_v2``, loaded with its own
-  ``from_pretrained`` (so independent of our loader);
-* our model, loaded with :func:`mlakv.model.loader.load_checkpoint`, once with
-  latent attention (the path every experiment uses) and once with the
-  decompressed attention of the reference.
+==============  ========  ============  =========================================
+implementation  dtype     attention     what the row shows
+==============  ========  ============  =========================================
+ours            float32   decompressed  our loader and our layers reproduce the
+                                        reference operation by operation
+ours            float32   latent        the absorbed form (the path every
+                                        experiment uses) is the same function
+ours            bfloat16  latent        the configuration all experiments run in
+reference       bfloat16  decompressed  the released model as it is normally run;
+                                        the size of a bfloat16 rounding effect
+==============  ========  ============  =========================================
 
-A last row reports our model in bfloat16, the precision all experiments run
-in, against the same float32 reference: what running in bfloat16 costs.
+The last two rows belong together: bfloat16 arithmetic moves the logits of
+either implementation away from the float32 result, and our bfloat16 run
+should be no further from it than the reference's own bfloat16 run.
 
-The two float32 models never exist at the same time (63 GB each for
-DeepSeek-V2-Lite); the reference logits are kept on the host in between.
+Two models never exist at the same time (63 GB each in float32 for
+DeepSeek-V2-Lite); the logits are kept on the host in between.
 
-Output: ``results/reference_check_<model>.csv``
+Output: ``results/reference_check_<model>.csv``.  Losses are next-token
+negative log-likelihoods in nats; ``kl_mean`` is the mean divergence of the
+float32 reference distribution from the row's distribution per position;
+``logit_std`` is the spread of the reference logits at a position, as the scale
+for the logit differences.
 
 Example::
 
@@ -120,30 +133,46 @@ def main() -> None:
     windows = windows_for(args, config)
     print(f"{len(windows)} windows of {args.length} tokens")
 
-    t0 = time.time()
-    reference = load_reference_checkpoint(args.model, args.device, torch.float32)
-    print(f"reference implementation loaded in float32 ({time.time() - t0:.0f} s)", flush=True)
-    expected = collect(functools.partial(reference_logits, reference), windows, args.device)
-    reference = None
-    release(args.device)
-
     rows = []
-    for dtype, paths in ((torch.float32, ("latent", "reference")), (torch.bfloat16, ("latent",))):
+
+    def report(implementation: str, dtype: torch.dtype, attention: str, got: list[torch.Tensor]) -> None:
+        """Add the comparison of one run with the float32 reference to the table."""
+        name = str(dtype).removeprefix("torch.")
+        row = {"implementation": implementation, "dtype": name, "attention": attention,
+               "against": "reference float32", **compare(expected, got, windows)}
+        rows.append(row)
+        print(f"  {implementation:9s} {name:9s} {attention:12s} ppl {row['ppl']:.4f} "
+              f"(reference {row['ppl_reference']:.4f})  "
+              f"|dnll| mean {row['nll_mean_abs_diff']:.2e} max {row['nll_max_abs_diff']:.2e}  "
+              f"KL {row['kl_mean']:.2e}  top-1 agreement {100 * row['top1_agreement']:.2f}%  "
+              f"|dlogit| mean {row['logit_mean_abs_diff']:.2e} max {row['logit_max_abs_diff']:.2e} "
+              f"(logit std {row['logit_std']:.2f})", flush=True)
+
+    # The yardstick, then the same class in bfloat16.
+    expected: list[torch.Tensor] = []
+    for dtype in (torch.float32, torch.bfloat16):
+        t0 = time.time()
+        reference = load_reference_checkpoint(args.model, args.device, dtype)
+        name = str(dtype).removeprefix("torch.")
+        print(f"reference implementation loaded in {name} ({time.time() - t0:.0f} s)", flush=True)
+        got = collect(functools.partial(reference_logits, reference), windows, args.device)
+        reference = None
+        release(args.device)
+        if dtype == torch.float32:
+            expected = got
+        else:
+            report("reference", dtype, "decompressed", got)
+
+    # Our implementation.  ``attn="reference"`` is our copy of the decompressed
+    # attention; the table calls it by what it does.
+    for dtype, paths in ((torch.float32, ("reference", "latent")), (torch.bfloat16, ("latent",))):
         t0 = time.time()
         ours = load_checkpoint(args.model, args.device, dtype)
         name = str(dtype).removeprefix("torch.")
         print(f"our implementation loaded in {name} ({time.time() - t0:.0f} s)", flush=True)
         for path in paths:
-            got = collect(ours, windows, args.device, attn=path)
-            row = {"ours_dtype": name, "ours_attention": path, "reference_dtype": "float32",
-                   **compare(expected, got, windows)}
-            rows.append(row)
-            print(f"  {name:9s} {path:9s} ppl {row['ppl']:.4f} (reference {row['ppl_reference']:.4f})  "
-                  f"|dnll| mean {row['nll_mean_abs_diff']:.2e} max {row['nll_max_abs_diff']:.2e}  "
-                  f"KL {row['kl_mean']:.2e}  top-1 agreement {100 * row['top1_agreement']:.2f}%  "
-                  f"|dlogit| mean {row['logit_mean_abs_diff']:.2e} max {row['logit_max_abs_diff']:.2e} "
-                  f"(logit std {row['logit_std']:.2f})", flush=True)
-            got = None
+            report("ours", dtype, "decompressed" if path == "reference" else path,
+                   collect(ours, windows, args.device, attn=path))
         ours = None
         release(args.device)
     write_rows(RESULTS / f"reference_check_{model_tag(args.model)}.csv", rows, vars(args))
