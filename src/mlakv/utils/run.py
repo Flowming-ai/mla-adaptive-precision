@@ -96,11 +96,23 @@ def write_rows(path: str | Path, rows: Iterable[dict], meta: dict | None = None)
         for key in row:
             if key not in fields:
                 fields.append(key)
-    with path.open("w", newline="") as f:
+    # Written to a temporary file and renamed: a reader (or a job that is
+    # stopped at its time limit) never sees a half-written result file.
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fields)
         writer.writeheader()
         writer.writerows(rows)
+    os.replace(tmp, path)
     info = environment()
     info["meta"] = meta or {}
     path.with_name(path.stem + "_env.json").write_text(json.dumps(info, indent=2, default=str) + "\n")
     return path
+
+
+def save_atomic(obj, path: str | Path) -> None:
+    """``torch.save`` through a temporary file, so that ``path`` is always a complete file."""
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    torch.save(obj, tmp)
+    os.replace(tmp, path)

@@ -108,7 +108,7 @@ def record_trace(step, first_step: int, stem, steps: int = 3) -> None:
         writer = csv.writer(f)
         writer.writerow(["operation", "calls", "cpu_ms_per_step", "gpu_ms_per_step"])
         events = prof.key_averages()
-        gpu = lambda e: getattr(e, "self_device_time_total", getattr(e, "self_cuda_time_total", 0))  # noqa: E731
+        gpu = lambda e: getattr(e, "self_device_time_total", getattr(e, "self_cuda_time_total", 0))
         for e in sorted(events, key=lambda e: -(gpu(e) + e.self_cpu_time_total)):
             writer.writerow([e.key, e.count, f"{e.self_cpu_time_total / 1e3 / steps:.4f}",
                              f"{gpu(e) / 1e3 / steps:.4f}"])

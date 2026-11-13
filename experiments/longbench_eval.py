@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from collections import defaultdict
 
@@ -95,11 +96,15 @@ def main() -> None:
                 if record is not None:
                     done[(record["config"], record["task"], record["index"])] = record
             print(f"resuming: {len(done)} predictions found in {preds_path.name}")
-    with preds_path.open("w") as preds:
-        preds.write(json.dumps({"settings": settings}) + "\n")
+    # Consolidate what is kept into a fresh file (renamed into place, so an
+    # interruption at this point loses nothing), then append to it.
+    tmp = preds_path.with_name(preds_path.name + ".tmp")
+    with tmp.open("w") as f:
+        f.write(json.dumps({"settings": settings}) + "\n")
         for record in done.values():
-            preds.write(json.dumps(record) + "\n")
-        preds.flush()
+            f.write(json.dumps(record) + "\n")
+    os.replace(tmp, preds_path)
+    with preds_path.open("a") as preds:
         for name, config in configs.items():
             t0 = time.time()
             cache = ReferenceCache(cfg, page_size=args.page_size, device=model.device,

@@ -31,11 +31,12 @@ need $S512 && stage serving_dips  $SERVE --trace dips --requests 200 --seeds 0 1
 # and no pressure at all (overhead of the mechanism).  All further serving
 # experiments take their time scale from the one above (--service-from), so
 # that the arrival processes are the same.
-SAME="--service-from results/serving_${TAG}_dips.csv"
-need $S512 && stage serving_tight $SERVE $SAME --trace tight --seeds 0 1 \
+DIPS=results/serving_${TAG}_dips.csv
+SAME="--service-from $DIPS"
+need $S512 $DIPS && stage serving_tight $SERVE $SAME --trace tight --seeds 0 1 \
     --policies bf16 static-C8R8 static-C4R8 static-C4R4 static-C2R4 static-opt@C4R4 adaptive@C4R4 adaptive@C2R4
-need $S512 && stage serving_walk  $SERVE $SAME --trace walk --requests 200 --seeds 0 1 2 --policies $CORE
-need $S512 && stage serving_const $SERVE $SAME --trace constant --seeds 0 \
+need $S512 $DIPS && stage serving_walk  $SERVE $SAME --trace walk --requests 200 --seeds 0 1 2 --policies $CORE
+need $S512 $DIPS && stage serving_const $SERVE $SAME --trace constant --seeds 0 \
     --policies bf16 static-C4R4 adaptive@C4R4 adaptive@C2R4
 
 # Ablation of the confidence bound: allocators that take the measured
@@ -45,10 +46,10 @@ need $S512 && stage static_z0     $PY experiments/static_quality.py --model $MOD
 
 # Extensions.  More seeds for the dips experiment: the same command with a
 # longer seed list continues the stage above (same measured time scale).
-need $S512 && stage serving_dips_more $SERVE --trace dips --requests 200 --seeds 0 1 2 3 4 5
+need $S512 && after serving_dips && stage serving_dips_more $SERVE --trace dips --requests 200 --seeds 0 1 2 3 4 5
 # Depth of the dips: where does on-demand demotion start to matter?
 for LOW in 0.2 0.5 0.7; do
-    need $S512 && stage serving_low_$LOW $SERVE $SAME --trace dips --requests 200 --seeds 0 1 \
+    need $S512 $DIPS && stage serving_low_$LOW $SERVE $SAME --trace dips --requests 200 --seeds 0 1 \
         --low $LOW --tag _low$LOW --policies $CORE
 done
 finish

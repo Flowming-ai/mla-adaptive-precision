@@ -11,10 +11,16 @@
 # failure continues where the previous one stopped.  To repeat a stage, remove
 # its marker; FORCE=1 ignores all markers.
 #
-# `finish` ends a pipeline.  If stages failed or were skipped, it waits a
-# limited time for the file RETRY_<pipeline> (created by hand after the cause
-# was fixed and the code was synchronised) and then starts another pass, in
-# which only the unfinished stages run.
+# Two jobs may work on the same pipeline at the same time, for example a
+# second job submitted as a continuation of the first.  A stage is locked while
+# a job runs it; another job skips it ("BUSY") and goes on with the next
+# unfinished stage.  A lock whose job no longer exists is ignored.
+#
+# `finish` ends a pipeline.  If stages failed, it waits a limited time for the
+# file RETRY_<pipeline> (created by hand after the cause was fixed and the code
+# was synchronised) and then starts another pass, in which only the unfinished
+# stages run.  If the only unfinished stages are being run by another job, it
+# exits at once instead of holding a GPU.
 ROOT=${MLAKV_ROOT:-/dpc/kuin0164/fangming/cosc738}
 PIPELINE=${PIPELINE:-$(basename "$0" .sh)}
 PASS=${PASS:-1}
@@ -26,10 +32,22 @@ PY=.venv/bin/python
 LOG=$ROOT/logs/${SLURM_JOB_NAME:-local}_${SLURM_JOB_ID:-0}
 DONE=$ROOT/done/$PIPELINE
 mkdir -p "$LOG" "$DONE"
-FAILED=""
+FAILED=""   # stages that ran and ended with a non-zero exit code
+SKIPPED=""  # stages whose inputs were missing
+BUSY=""     # stages that another job is running
+JOB=${SLURM_JOB_ID:-$$}
 echo "pipeline $PIPELINE, pass $PASS, logs in $LOG"
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
 $PY -c "import torch, triton; print('torch', torch.__version__, 'triton', triton.__version__, 'cuda', torch.cuda.is_available())"
+
+alive() {  # alive <job>: does that job (Slurm job id, or process id outside Slurm) still exist?
+    [ -n "$1" ] || return 1
+    if command -v squeue > /dev/null 2>&1; then
+        squeue -h -j "$1" -o %i 2>/dev/null | grep -qx "$1"
+    else
+        kill -0 "$1" 2>/dev/null
+    fi
+}
 
 stage() {  # stage <name> <command...>
     local name=$1; shift
@@ -37,12 +55,23 @@ stage() {  # stage <name> <command...>
         echo "=== DONE  $name (finished earlier; remove $DONE/$name to repeat it)"
         return 0
     fi
+    local lock="$DONE/$name.lock" owner
+    if ! (set -o noclobber; echo "$JOB" > "$lock") 2> /dev/null; then
+        owner=$(cat "$lock" 2> /dev/null)
+        if [ "$owner" != "$JOB" ] && alive "$owner"; then
+            echo "=== BUSY  $name (job $owner is running it)"
+            BUSY="$BUSY $name"
+            return 0
+        fi
+        echo "$JOB" > "$lock"  # the lock was left behind by a job that no longer exists
+    fi
     echo "=== $(date '+%F %T') START $name: $*"
     "$@" > "$LOG/$name.pass$PASS.log" 2>&1
     local rc=$?
     echo "=== $(date '+%F %T') END   $name rc=$rc"
     echo "$name pass$PASS $rc" >> "$LOG/status.txt"
     if [ $rc -eq 0 ]; then touch "$DONE/$name"; else FAILED="$FAILED $name"; fi
+    rm -f "$lock"
     return 0
 }
 
@@ -51,7 +80,18 @@ need() {  # need <file...>: succeeds only if all files exist
     for f in "$@"; do
         if [ ! -e "$f" ]; then
             echo "=== SKIP: required input $f is missing"
-            FAILED="$FAILED (skipped:$(basename "$f"))"
+            SKIPPED="$SKIPPED $(basename "$f")"
+            return 1
+        fi
+    done
+}
+
+after() {  # after <stage...>: succeeds only if those stages have finished
+    local s
+    for s in "$@"; do
+        if [ ! -e "$DONE/$s" ]; then
+            echo "=== SKIP: stage $s has not finished yet"
+            SKIPPED="$SKIPPED after:$s"
             return 1
         fi
     done
@@ -59,12 +99,16 @@ need() {  # need <file...>: succeeds only if all files exist
 
 finish() {  # summary; another pass over the unfinished stages if one is requested in time
     echo "=== pass $PASS finished $(date '+%F %T')"
-    cat "$LOG/status.txt" 2>/dev/null
-    if [ -z "$FAILED" ]; then
+    cat "$LOG/status.txt" 2> /dev/null
+    if [ -z "$FAILED$SKIPPED$BUSY" ]; then
         echo "=== all stages finished"
         exit 0
     fi
-    echo "=== unfinished:$FAILED"
+    echo "=== failed:${FAILED:- none}; inputs missing:${SKIPPED:- none}; run by another job:${BUSY:- none}"
+    if [ -z "$FAILED" ] && [ -n "$BUSY" ]; then
+        echo "=== another job is working on this pipeline; this one ends here"
+        exit 0
+    fi
     if [ "$PASS" -ge "${MAX_PASSES:-3}" ]; then
         exit 1
     fi

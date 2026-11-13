@@ -61,7 +61,15 @@ from mlakv.policy.plan import (
 from mlakv.serve.engine import ServingEngine
 from mlakv.serve.metrics import summarize
 from mlakv.serve.workload import BudgetTrace, make_requests, poisson_arrivals
-from mlakv.utils.run import RESULTS, documents_for, geometry_of, load_model, model_tag, write_rows
+from mlakv.utils.run import (
+    RESULTS,
+    documents_for,
+    geometry_of,
+    load_model,
+    model_tag,
+    save_atomic,
+    write_rows,
+)
 
 
 def parse_bits(name: str) -> tuple[int, int]:
@@ -243,11 +251,11 @@ def main() -> None:
     def save() -> None:
         """Rewrite the result files from ``state`` (called after every run)."""
         RESULTS.mkdir(parents=True, exist_ok=True)
-        torch.save(state, state_path)
+        save_atomic(state, state_path)
         write_rows(RESULTS / f"serving_{tag}.csv", state["rows"].values(), vars(args))
         write_rows(RESULTS / f"serving_{tag}_timeline.csv",
                    [t for rows in state["timeline"].values() for t in rows], vars(args))
-        torch.save(state["tokens"], RESULTS / f"serving_{tag}_tokens.pt")
+        save_atomic(state["tokens"], RESULTS / f"serving_{tag}_tokens.pt")
 
     for seed in args.seeds:
         arrivals = poisson_arrivals(args.requests, rate, seed=seed)
