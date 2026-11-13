@@ -330,3 +330,28 @@ def test_levels_round_trip(tmp_path):
     t.save(tmp_path / "t.json")
     again = SensitivityTable.load(tmp_path / "t.json")
     assert again.level == t.level and again.level_stderr == t.level_stderr
+
+
+
+def test_shared_profile_distributes_the_levels():
+    """With one profile per path the 4- and 8-bit estimates are shares of their levels."""
+    L, noise = 12, 2e-4
+    t = _noisy_table(L, lambda layer, path, bits: 2e-4, noise, seed=11)
+    t.delta[(9, "c", 2)], t.stderr[(9, "c", 2)] = 1.8e-2, 2e-3  # one layer carries most of the 2-bit loss
+    t.level = {("c", 8): 0.0, ("c", 4): 1.2e-3, ("c", 2): 2.1e-2, ("r", 8): -1e-4, ("r", 4): 6e-4, ("r", 2): 2.4e-3}
+    p = t.pooled(share_profile=True)
+    assert p.meta["share_profile"] is True
+    two = [p.delta[(layer, "c", 2)] for layer in range(L)]
+    four = [p.delta[(layer, "c", 4)] for layer in range(L)]
+    assert sum(four) == pytest.approx(1.2e-3, rel=1e-9)
+    for a, b in zip(two, four):
+        assert b == pytest.approx(1.2e-3 * a / sum(two), rel=1e-9)
+    assert four[9] > 0.5 * 1.2e-3  # the layer that dominates at 2 bits dominates at 4 bits
+    assert all(p.delta[(layer, "c", 8)] == 0.0 for layer in range(L))  # a level of zero: free
+    assert all(p.delta[(layer, "r", 8)] == 0.0 for layer in range(L))  # a negative level too
+    # The ladder keeps that layer's content at 8 bits longer than any other layer's.
+    steps = [s for s in demotion_ladder(t, GEO, estimator="profile") if s.path == "c" and s.to_bits == 4]
+    assert steps[-1].layer == 9
+    # Without levels there is nothing to distribute: the estimates are the pooled ones.
+    t.level = {}
+    assert t.pooled(share_profile=True).delta == t.pooled().delta
