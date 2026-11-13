@@ -30,6 +30,8 @@ pipeline() {
     # Design study of the storage format (simulation, in the reference basis): the
     # measurements behind the choices above.
     stage codec_study    $PY experiments/codec_study.py --model $MODEL
+    # ... and what the candidate formats do to the attention of each layer.
+    stage attention_shift $PY experiments/attention_shift.py --model $MODEL
 
     # The latent basis of the checkpoint.  Every stage below that is marked
     # `after basis` loads the model with it.

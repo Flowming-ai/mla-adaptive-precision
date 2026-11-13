@@ -47,6 +47,8 @@ pipeline() {
     stage train_small    $PY scripts/train_small.py --tokenizer $LITE --out $SMALL --length 4096 --batch 8 --steps 12000
     SS=results/sensitivity_mla-small_g$([ $G = 0 ] && echo 128 || echo $G).json
     after train_small && stage basis_small   $PY scripts/fit_basis.py --model $SMALL $BASIS_OPTS
+    after train_small && stage small_codec   $PY experiments/codec_study.py --model $SMALL --windows 12
+    after train_small && stage small_shift   $PY experiments/attention_shift.py --model $SMALL --windows 2 --length 2048
     after basis_small && stage small_calib   $PY experiments/calibrate.py --model $SMALL --content-group $G --windows 16 --length 2048
     after small_calib && stage small_static  $PY experiments/static_quality.py --model $SMALL --content-group $G --sensitivity $SS --windows 48
     after small_calib && stage small_serving $PY experiments/serving.py --model $SMALL --content-group $G --sensitivity $SS --trace dips \
