@@ -15,7 +15,6 @@ written for this project. Files copied from elsewhere are only in
 | `docs/` | `DESIGN.md` (why it is built this way), `THIRD_PARTY.md` (external sources and what was changed), `NOVELTY.md` (comparison with the closest work), `REPRODUCE.md` (commands and hardware), `FILES.md` (this file), `zh/` (Chinese project notes). |
 | `results/` | Raw CSV files of every experiment, each with an `_env.json` describing hardware, library versions and the git commit. |
 | `figures/` | Figures generated from `results/` by `experiments/make_figures.py`. |
-| `paper/` | LaTeX source of the report. |
 | `models/`, `data/` | Created by `scripts/download.py`; not part of the repository. |
 
 ## `src/mlakv/` - the package
