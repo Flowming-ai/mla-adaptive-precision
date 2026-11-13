@@ -1,0 +1,49 @@
+{
+  "python": "3.12.15",
+  "platform": "Linux-5.14.0-570.55.1.el9_6.x86_64-x86_64-with-glibc2.34",
+  "cpu": "INTEL(R) XEON(R) PLATINUM 8562Y+",
+  "torch": "2.11.0+cu128",
+  "cuda_runtime": "12.8",
+  "triton": "3.6.0",
+  "git_commit": "cab03f91a13120495dccbf6dc480d5490fd9954b",
+  "git_dirty": true,
+  "gpu": "NVIDIA H200",
+  "gpu_memory_gib": 139.8,
+  "gpu_compute_capability": "9.0",
+  "gpu_sm_count": 132,
+  "nvidia_driver": [
+    "580.95.05"
+  ],
+  "latent_basis": null,
+  "codes": "rise",
+  "meta": {
+    "model": "models/DeepSeek-V2-Lite",
+    "windows": 4,
+    "length": 4096,
+    "first_query": 1024,
+    "query_stride": 16,
+    "candidates": [
+      "rise4.g512",
+      "tread4.g512",
+      "rise4.g512.eq",
+      "rise4.g512.had",
+      "rise4.g512.nhad",
+      "affine4.g64",
+      "rise2.g512",
+      "tread2.g512",
+      "rise2.g512.eq",
+      "rise2.g512.had",
+      "rise2.g512.nhad",
+      "tread2.g512.had",
+      "affine2.g64",
+      "affine2.g64.nhad"
+    ],
+    "recent_pages": 2,
+    "sink_pages": 1,
+    "page_size": 64,
+    "stat_windows": 4,
+    "articles": 400,
+    "seed": 0,
+    "tag": ""
+  }
+}

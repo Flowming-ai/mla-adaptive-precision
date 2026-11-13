@@ -110,7 +110,10 @@ RoPE key at 8 bits, WikiText-103 test):
 | channels equalised, then mid-rise, one scale per token | +0.117 | +0.962 |
 | **Hadamard rotation, then mid-rise, one scale per token** | **+0.0007** | **+0.0102** |
 | Hadamard rotation, then mid-rise, one scale per 64 coordinates | +0.0000 | +0.0057 |
-| Hadamard rotation, then mid-tread, one scale per token | +0.0003 | +0.0159 |
+| Hadamard rotation, then mid-tread, one scale per token | +0.0003 | +0.0160 |
+| Hadamard rotation of the normalised latent, then mid-rise, one scale per token | +0.0006 | +0.0163 |
+| Hadamard rotation of the normalised latent, then affine (QuantMLA's QuaRot baseline) | +0.0007 | +0.0204 |
+| Hadamard rotation, then affine round-to-nearest, 64 coordinates | +0.0002 | +0.0081 |
 
 What the latents look like explains the first row: a few channels are
 consistently much larger than the rest (the largest coordinate of a token is 5
@@ -132,29 +135,39 @@ the same for mid-rise and mid-tread codes with one scale per token (1.9% and
 1.7%), whose losses differ fifty-fold.
 
 `experiments/attention_shift.py` looks at one layer at a time, with exact and
-quantised tokens competing in the same softmax as they do in the cache. In the
-most affected layer of the small model, at 2 bits:
+quantised tokens competing in the same softmax as they do in the cache. For
+DeepSeek-V2-Lite, in the layer that mid-rise codes change most (layer 10):
 
-| content latent stored as | attention KL | attention mass on quantised tokens | change of the layer output | same, exact weights |
-|---|---|---|---|---|
-| mid-rise, one scale per token | 0.56 | +0.10 | 4.60 | 1.68 |
-| mid-tread, one scale per token | 0.43 | -0.11 | 0.20 | 0.26 |
-| Hadamard rotation, then mid-rise | 0.09 | -0.00 | 0.13 | 0.11 |
+| content latent stored as | bits | attention KL | attention mass on quantised tokens | change of the layer output | same, exact weights |
+|---|---|---|---|---|---|
+| mid-rise, one scale per token | 4 | 0.66 | +0.105 | 18 | 0.024 |
+| mid-tread, one scale per token | 4 | 0.011 | +0.001 | 0.007 | 0.004 |
+| Hadamard rotation, then mid-rise | 4 | 0.002 | +0.000 | 0.001 | 0.001 |
+| mid-rise, one scale per token | 2 | 5.7 | +0.366 | 188 | 0.52 |
+| mid-tread, one scale per token | 2 | 0.22 | -0.100 | 0.12 | 0.10 |
+| Hadamard rotation, then mid-rise | 2 | 0.03 | +0.011 | 0.02 | 0.01 |
 
-(output change: squared change of the attention output in the residual stream
-relative to its squared norm). The two codes without rotation disturb the
-attention distribution about equally; what separates them is the value path.
-A mid-rise code reads every coordinate that is small against the range back
-as plus or minus half a step - an error much larger than the coordinate, and
-as deterministic as the coordinate itself, so it does not average out over the
-tokens a head attends to. The layer output changes by more than its own norm
-even with the exact attention weights (1.68), and the noisy scores draw
-additional attention to the quantised tokens (+0.10), which makes it worse
-(4.60). A mid-tread code loses the small coordinates instead: the output
-changes six times less and attention recedes to the tokens that are still
-exact, which is the harmless direction. After the rotation every coordinate
-fills the range, the error is small against the coordinate, and both effects
-are gone.
+(the exact model puts 0.25 of the attention mass of this layer on the
+quantised part of the context; output change: squared change of the attention
+output in the residual stream relative to its squared norm). A mid-rise code
+reads every coordinate that is small against the range back as plus or minus
+half a step. A token whose range is set by one large coordinate thus gets a
+large error in all its other coordinates, and its attention score a large
+error with it. The *variance* of the score error is small - 1% of the variance
+of the scores at 4 bits, the same as for the mid-tread code - but the softmax
+follows the largest scores: a few tokens with large positive errors take
+attention away from the others, the attention distribution diverges (KL 0.66
+against 0.011) and a tenth of the mass moves onto quantised tokens. With the
+attention weights of the exact model the same quantised values change the
+output by 2% of its squared norm; with the disturbed weights, by 18 times its
+squared norm. A mid-tread code loses the small coordinates instead of
+inflating them: at 4 bits the attention hardly changes, at 2 bits it recedes
+to the tokens that are still exact - the harmless direction - and the output
+changes a thousand times less than with the mid-rise code. After the rotation
+every coordinate fills the range and neither effect is left. (In the small model the same
+comparison comes out through the value path: mid-rise and mid-tread codes
+disturb the attention of its most affected layer equally, KL 0.56 and 0.43,
+but mid-rise changes the output 23 times more.)
 
 **The latent basis.** MLA touches a cached content latent only through two
 matrices: scores use `W_UK c`, the output is `W_UV sum_j a_j c_j`. For any
@@ -165,22 +178,48 @@ one 512 x 512 product per layer. We use a randomised Hadamard rotation
 (`H diag(+-1) / sqrt(d_c)`, no data needed): every new coordinate is a signed
 mean of all old ones, so the coordinates become Gaussian-like with zero-mean
 errors, and the mid-rise code - one more level than mid-tread, nested by
-shifts - is the better of the two rules (last rows). Equalising before
-rotating is worse than rotating alone (+0.0014 / +0.033): the rotation alone
-spreads the error evenly in absolute terms, equalisation makes it proportional
-to the size of a channel.
+shifts - is the better of the two rules at 2 bits. Where the rotation is
+applied matters: rotating the latent the attention consumes (after the gain of
+its RMSNorm) loses 0.0102 nats at 2 bits, rotating the normalised latent
+before the gain 0.0163, and equalising the channels before rotating 0.033.
+The rotation spreads the error evenly over the coordinates of the vector it is
+applied to, and it is the latent after the gain that `W_UK` and `W_UV` read.
+The form before the gain is the one that fuses into the weights without any
+work at run time and the one QuantMLA uses for its transformations and for its
+QuaRot baseline; ours costs the product mentioned above.
 
-The RoPE key has less freedom: the stored key must remain a key that the
-position encoding has rotated plane by plane, and only a scaling of whole
-planes commutes with that. Scaling the planes to equal size does not help
-(4 bits: +0.046 against +0.019 without). The RoPE key therefore stays in the
-reference basis; its 4-bit code costs +0.019 when used in every layer, which
-the layer-wise allocation of Section 6 avoids where it is expensive.
+**The RoPE key** is cached after the position encoding has rotated it, and the
+query it meets is computed and rotated at every step. The score of the two is
+unchanged if the cache holds `T_r k` and the rotated query is multiplied by
+`T_r^-1` - any invertible `T_r`, at one 64 x 64 product per query and per
+cached token. (A transform cannot be folded into the projection weights in
+front of the position encoding unless it commutes with it, which only scalings
+and rotations of whole rotation planes do; that is the family QuantMLA learns.
+Its QuaRot baseline uses the rotation after the position encoding, as we do.)
+Loss when every layer stores the RoPE key in the given format, content latent
+at 8 bits:
+
+| RoPE key stored as | 4 bits | 2 bits |
+|---|---|---|
+| mid-rise, one scale | +0.0194 | +4.65 |
+| mid-tread, one scale | +0.0157 | +0.266 |
+| affine round-to-nearest (QuantMLA's quantiser) | +0.0046 | +0.554 |
+| planes equalised, then mid-rise | +0.0457 | +3.28 |
+| mid-rise, four scales | +0.0041 | +1.28 |
+| **Hadamard rotation, then mid-rise, one scale** | **+0.0021** | **+0.172** |
+| Hadamard rotation, then mid-rise, four scales | +0.0013 | +0.049 |
+
+The rotation makes the 4-bit RoPE key nearly free. Two bits remain expensive
+for this path, and they would save only 16 bytes per token and layer; the
+layer-wise allocation of Section 6 decides where, if anywhere, to use them.
 
 The basis is stored with the checkpoint (`latent_basis.pt`, written by
 `scripts/fit_basis.py`) and applied by `load_model`; the folded matrices are
 kept in float32 because `W T^-1` is not representable in bfloat16. The model
-is the same function in any basis (`tests/test_basis.py`, float64). Baseline
+is the same function in any basis (`tests/test_basis.py`, float64; with the
+released weights in float32 the logits of the rotated model differ from the
+reference implementation by 4e-6 on average, like those of the unrotated one,
+`results/reference_check_*.csv`). Baseline
 codecs are defined on the latents of the reference model and are applied
 there (`InBasis`), so a baseline row means the same with and without a basis.
 
