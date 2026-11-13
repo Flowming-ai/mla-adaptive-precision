@@ -61,12 +61,28 @@ do, taken from the full texts (line references are kept in the project notes).
    small matrix product per cached token and gives a lower loss than the
    offline-fusible form (study candidates `had`, `nhad`, `eqhad`).
 
-3. **A nested, per-layer, two-path allocation.** Static optima for different
-   budgets are not reachable from one another by lowering precision only. The
-   demotion ladder orders single steps by loss per byte on each item's convex
-   hull; its plans are nested, coincide with the exact static optimum on convex
-   curves, and treat the content latent and the RoPE key of every layer as
-   separate items.
+3. **A nested, per-layer, two-path allocation, calibrated against the noise
+   of the model.** Static optima for different budgets are not reachable from
+   one another by lowering precision only. The demotion ladder orders single
+   steps by loss per byte on each item's convex hull; its plans are nested,
+   coincide with the exact static optimum on convex curves, and treat the
+   content latent and the RoPE key of every layer as separate items.
+
+   *What it takes to calibrate such a ladder on a bfloat16 model.* The
+   statistics are textbook (random-effects pooling, Cochran's test); the
+   observations that make them necessary are ours. A read that changes no
+   value but the order of the attention sums moves the loss of 98% of the
+   tokens of DeepSeek-V2-Lite (0.03 nats per token on average), which sets a
+   floor of about 0.0003 nats under every measured difference; 115 of the 162
+   entries of the sensitivity table are below two of their standard errors;
+   and a ladder that reads the table entry by entry is worse than a ladder
+   that ignores it at four of five budgets (the selection effect). With
+   entries measured against a null read, levels measured for all layers at
+   once and estimates pooled over layers that do not differ detectably, the
+   ladder is never worse than the one without sensitivities and lowers its
+   loss by 28 to 49% on held-out text where the cache is squeezed to 25 to 16%
+   of its exact size. After the rotation the layers of this model differ
+   measurably only at 2 bits; what differs at every width is the two paths.
 
 4. **In-place, allocation-free conversion with charged cost.** Pages are
    rewritten where they are and their blocks shrink; a cache that is exactly at
