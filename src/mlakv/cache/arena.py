@@ -18,7 +18,10 @@ Layout
   integer pages have a companion *scale page* (one float16 per token and group)
   that is allocated when the page is first quantised and survives later
   demotions unchanged.  A demotion rewrites a page **in place** and returns the
-  unused tail of its block, so pages never move.
+  unused tail of its block; it needs no free memory.  The tails are smaller
+  than a bfloat16 page, so when no whole block is left for a new page the cache
+  **compacts** the arena (:meth:`ArenaCache.compact`): half-free blocks are
+  merged pairwise by copying, which is the only time a page moves.
 * **Page tables** - for every (layer, path, sequence slot, page index) the
   arena offset of the payload and of the scale page, mirrored on the GPU for
   the kernels, plus the bit width on the host for the control logic.
@@ -45,7 +48,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import torch
 
-from mlakv.cache.allocator import BuddyAllocator
+from mlakv.cache.allocator import BuddyAllocator, OutOfArena, OutOfBudget
 from mlakv.config import MLAConfig
 from mlakv.kernels import convert as kc
 from mlakv.kernels import decode as kd
@@ -72,6 +75,9 @@ class ConversionStats:
     seconds: float = 0.0  # wall-clock, measured with synchronisation when profiling is on
     kernel_seconds: float = 0.0  # part of ``seconds`` spent in the GPU kernels (profiling only)
     events: int = 0
+    compactions: int = 0  # passes of ArenaCache.compact that moved something
+    bytes_moved: int = 0  # bytes copied by those passes
+    compaction_seconds: float = 0.0  # time spent in them: host work, plus the copies when profiling
 
     def as_dict(self) -> dict[str, float]:
         return dict(self.__dict__)
@@ -282,21 +288,101 @@ class ArenaCache:
         self.tab[layer, path, 1, index, page] = upd[:, 5].to(torch.int32)
         self._pending.clear()
 
-    def _grow(self, index: int, new_tokens: int) -> None:
-        """Allocate the bfloat16 pages needed to append ``new_tokens`` to a slot."""
-        slot = self._slots[index]
-        target = -(-(slot.length + new_tokens) // self.page)
-        if target > slot.capacity_pages:
-            raise RuntimeError(f"sequence {slot.seq_id} exceeds its capacity")
+    def _grow(self, indices: Sequence[int], new_tokens: int) -> None:
+        """Allocate the bfloat16 pages needed to append ``new_tokens`` to each of the slots.
+
+        All or nothing: if the budget or the arena cannot supply every page, an
+        exception is raised before any state has changed.
+        """
+        todo = []  # (slot index, first new page, number of pages after growing)
+        pages = 0
+        for index in indices:
+            slot = self._slots[index]
+            target = -(-(slot.length + new_tokens) // self.page)
+            if target > slot.capacity_pages:
+                raise RuntimeError(f"sequence {slot.seq_id} exceeds its capacity")
+            if target > slot.num_pages:
+                todo.append((index, slot.num_pages, target))
+                pages += target - slot.num_pages
+        if not pages:
+            return
         sizes = (self.page_bytes(CONTENT, 16), self.page_bytes(ROPE, 16))
-        for page in range(slot.num_pages, target):
-            for layer in range(self.L):
-                for path in (CONTENT, ROPE):
-                    self._set_entry(layer, path, index, page, self.alloc.alloc(sizes[path]), -1)
-            self.bits[:, :, index, page] = 16
-        if target != slot.num_pages:
+        count = pages * self.L
+        if self.alloc.used_bytes + count * sum(sizes) > self.alloc.budget_bytes:
+            raise OutOfBudget(
+                f"need {count * sum(sizes)} bytes, {self.alloc.used_bytes} of "
+                f"{self.alloc.budget_bytes} budget bytes in use"
+            )
+        self._ensure_blocks([(sizes[CONTENT], count), (sizes[ROPE], count)])
+        blocks = [self.alloc.alloc_many(sizes[path], count) for path in (CONTENT, ROPE)]
+        k = 0
+        for index, first, target in todo:
+            for page in range(first, target):
+                for layer in range(self.L):
+                    self._set_entry(layer, CONTENT, index, page, blocks[CONTENT][k], -1)
+                    self._set_entry(layer, ROPE, index, page, blocks[ROPE][k], -1)
+                    k += 1
+                self.bits[:, :, index, page] = 16
+            slot = self._slots[index]
             slot.num_pages = target
             slot.layout_version += 1
+
+    def _ensure_blocks(self, requests: Sequence[tuple[int, int]]) -> None:
+        """Make sure the arena can supply ``count`` blocks of ``nbytes`` for every request.
+
+        If the free memory is too fragmented the arena is compacted first; if
+        that is not enough either, :class:`OutOfArena` is raised.  Nothing is
+        allocated here, so no block is in flight while pages are moved.
+        """
+        if not self.alloc.can_supply(requests):
+            self.compact()
+            if not self.alloc.can_supply(requests):
+                raise OutOfArena("the arena is full: not enough free blocks even after compaction")
+
+    def compact(self) -> int:
+        """Merge the free memory of the arena into whole blocks; returns the bytes copied.
+
+        In-place demotion leaves the tail of every demoted block free.  Those
+        tails serve scale pages and RoPE pages, but a new bfloat16 content page
+        needs a whole block.  The allocator pairs the half-free blocks
+        (:meth:`mlakv.cache.allocator.BuddyAllocator.compact`); this method
+        copies the bytes and redirects the page tables.  Work lists hold page
+        numbers, not addresses, so they stay valid; kernels that were launched
+        earlier run before the copies because the device executes in order.
+        """
+        if self.profile:
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        self._flush_tables()
+        moved = 0
+        origin: dict[int, int] = {}  # offset now -> offset before the pass
+        for order, regions, blocks in self.alloc.compact():
+            size = self.unit << order
+            rows = self.arena.view(-1, size)  # the arena as an array of blocks of this order
+            src = torch.tensor([a >> order for a, _ in regions], device=self.device)
+            dst = torch.tensor([b >> order for _, b in regions], device=self.device)
+            rows[dst] = rows[src]
+            moved += len(regions) * size
+            for old, new in blocks:
+                origin[new] = origin.pop(old, old)
+        if origin:
+            news = np.fromiter(origin.keys(), dtype=np.int64, count=len(origin))
+            olds = np.fromiter(origin.values(), dtype=np.int64, count=len(origin))
+            order = np.argsort(olds)
+            olds, news = olds[order], news[order]
+            for table in (self.off, self.soff):  # every block is referenced by exactly one entry
+                flat = table.reshape(-1)
+                pos = np.minimum(np.searchsorted(olds, flat), len(olds) - 1)
+                hit = olds[pos] == flat
+                flat[hit] = news[pos[hit]]
+            self.tab[:, :, 0] = torch.from_numpy(self.off).to(self.device)
+            self.tab[:, :, 1] = torch.from_numpy(self.soff).to(self.device)
+            self.stats.compactions += 1
+            self.stats.bytes_moved += moved
+        if self.profile:
+            torch.cuda.synchronize()
+        self.stats.compaction_seconds += time.perf_counter() - t0
+        return moved
 
     # ------------------------------------------------------------------
     # Model-facing interface (LatentCacheBackend)
@@ -318,8 +404,7 @@ class ArenaCache:
         if layer == 0:
             # Allocate for all layers up front so that a step either has all the
             # memory it needs or fails before any state was changed.
-            for index in self._active:
-                self._grow(index, n)
+            self._grow(self._active, n)
             self._flush_tables()
             self.ntok[self._active_slots_gpu.long()] += n  # kernels see the new tokens
         if n == 1:
@@ -396,7 +481,7 @@ class ArenaCache:
         index = self._slot_of[seq_id]
         slot = self._slots[index]
         n = c.shape[0]
-        self._grow(index, n)
+        self._grow([index], n)
         self._flush_tables()
         c, k_r = c.to(torch.bfloat16), k_r.to(torch.bfloat16)
         for layer in range(self.L):
@@ -537,11 +622,10 @@ class ArenaCache:
 
         The conversion is done **in place**: the kernel overwrites the start of
         each page's block with the smaller representation and the block is then
-        shrunk, which returns its tail to the allocator.  Page addresses do not
-        change and no free memory is needed, so a cache that is exactly at its
-        budget can still be demoted.  The only allocation is the scale page a
-        page receives when it is quantised for the first time (2 bytes per
-        token and scale group).
+        shrunk, which returns its tail to the allocator.  No free memory is
+        needed, so a cache that is exactly at its budget can still be demoted.
+        The only allocation is the scale page a page receives when it is
+        quantised for the first time (2 bytes per token and scale group).
         """
         return self.demote_layers([layer], path, pages, to_bits)
 
@@ -596,20 +680,22 @@ class ArenaCache:
             sel = todo & (current == from_bits)
             la, idx, pg = lay[sel], index[sel], page[sel]
             n = int(sel.sum())
-            blocks = self.off[la, p, idx, pg]
             rows = np.zeros((n, 2), dtype=np.int32)
-            rows[:, 0] = blocks
             if from_bits == 16:
                 # First quantisation: the page gets its scale page.  This small
                 # allocation is the only memory a demotion ever asks for; it is
                 # exempt from the budget because the page it belongs to shrinks
-                # by far more in the same call.
+                # by far more in the same call.  It comes before the addresses
+                # of the pages are read, because it may compact the arena.
+                self._ensure_blocks([(self.scale_page_bytes(p), n)])
                 scale_blocks = np.asarray(
                     self.alloc.alloc_many(self.scale_page_bytes(p), n, enforce_budget=False), dtype=np.int32
                 )
                 rows[:, 1] = scale_blocks
                 self.soff[la, p, idx, pg] = scale_blocks
                 self.tab[dev(la), p, 1, dev(idx), dev(pg)] = dev(scale_blocks)
+            blocks = self.off[la, p, idx, pg]
+            rows[:, 0] = blocks
             worklist = torch.from_numpy(rows).to(self.device)
             if self.profile:
                 torch.cuda.synchronize()

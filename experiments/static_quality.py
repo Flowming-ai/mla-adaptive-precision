@@ -77,6 +77,9 @@ def main() -> None:
               f"dnll {row['dnll']:+.5f} +- {row['dnll_se']:.5f}   ({time.time() - t0:.0f} s)", flush=True)
         write_rows(RESULTS / f"static_quality_{tag}.csv", rows, meta)  # rewritten after every configuration
     write_rows(RESULTS / f"static_quality_{tag}.csv", rows, meta)
+    failed = [row["config"] for row in rows if row.get("error")]
+    if failed:
+        raise SystemExit(f"{len(failed)} configurations failed: {', '.join(failed)}")
 
 
 if __name__ == "__main__":
