@@ -44,9 +44,6 @@ pipeline() {
     # Training does not involve the cache: a checkpoint trained by the first
     # generation of this pipeline is kept.
     [ -e "$ROOT/done/side/train_small" ] && touch "$DONE/train_small"
-    for S in kernels_g512 kernels_g64 conversion; do  # nor do the synthetic benchmarks of this generation's kernels
-        [ -e "$ROOT/done/side.2/$S" ] && touch "$DONE/$S"
-    done
     stage train_small    $PY scripts/train_small.py --tokenizer $LITE --out $SMALL --length 4096 --batch 8 --steps 12000
     SS=results/sensitivity_mla-small_g$([ $G = 0 ] && echo 128 || echo $G).json
     after train_small && stage basis_small   $PY scripts/fit_basis.py --model $SMALL $BASIS_OPTS
