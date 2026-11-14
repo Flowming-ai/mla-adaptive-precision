@@ -152,7 +152,7 @@ def fig_kernel_gpus() -> bool:
     gpus = [g for g in GPU_NAMES if (RESULTS / f"kernel_latency_{g}_g512.csv").exists()]
     if len(gpus) < 2:
         return False
-    fig, axes = plt.subplots(1, len(gpus), figsize=(COL, 1.65), sharey=True, gridspec_kw={"wspace": 0.12})
+    fig, axes = plt.subplots(1, len(gpus), figsize=(COL, 1.45), sharey=True, gridspec_kw={"wspace": 0.12})
     for ax, gpu, letter in zip(axes, gpus, "ab"):
         d = pd.read_csv(RESULTS / f"kernel_latency_{gpu}_g512.csv")
         d = d[d.kernel == "ours"]
@@ -312,16 +312,27 @@ def _valid(d: pd.DataFrame) -> pd.DataFrame:
     return d[d["error"].isna()] if "error" in d.columns else d
 
 
-def fig_static_quality(model: str, group: int) -> bool:
+def fig_static_quality(model: str, group: int, column: bool = False) -> bool:
     """(a) loss increase versus cache bytes of the fixed configurations,
-    (b) measured sensitivity of every layer and path."""
+    (b) measured sensitivity of every layer and path.
+
+    ``column`` draws panel (a) alone at the width of one column (the version
+    the report uses).
+    """
     f = RESULTS / f"static_quality_{model}_g{group}.csv"
     sens_file = RESULTS / f"sensitivity_{model}_g{group}.json"
     if not (f.exists() and sens_file.exists()):
         return False
     d = _valid(pd.read_csv(f)).set_index("config")
+    if not any(n.startswith("ladder@") for n in d.index):
+        return False
     full = d.loc["bf16", "bytes_per_token"]
-    fig, axes = plt.subplots(1, 2, figsize=(WIDE, 2.15), gridspec_kw={"wspace": 0.27, "width_ratios": [1.25, 1.0]})
+    if column:
+        fig, ax = plt.subplots(figsize=(COL, 1.8))
+        axes = [ax]
+    else:
+        fig, axes = plt.subplots(1, 2, figsize=(WIDE, 2.15),
+                                 gridspec_kw={"wspace": 0.27, "width_ratios": [1.25, 1.0]})
 
     ax = axes[0]
 
@@ -355,8 +366,10 @@ def fig_static_quality(model: str, group: int) -> bool:
     # to the left of the marker, where no curve runs.
     for name, row in uniform.iterrows():
         c_bits, r_bits = name[1:].split("R")
+        # (2/8 sits between two curves: its label goes above and to the right.)
+        offset, align = ((4, 4), "left") if name == "C2R8" else ((-3, -7), "right")
         ax.annotate(f"{c_bits}/{r_bits}", (100 * row.bytes_per_token / full, row.dnll), textcoords="offset points",
-                    xytext=(-3, -7), ha="right", fontsize=5.3, color=GREY)
+                    xytext=offset, ha=align, fontsize=5.3, color=GREY)
     ax.axhline(0.0, color=BLACK, linewidth=0.5)
     ax.set_xscale("log")
     ticks = [15, 20, 30, 40, 60]
@@ -373,6 +386,9 @@ def fig_static_quality(model: str, group: int) -> bool:
     ax.set_ylabel("loss increase (nats per token)")
     ax.grid(True, which="major")
     ax.legend(loc="upper right", ncol=1, handlelength=1.6, labelspacing=0.2, borderaxespad=0.1, fontsize=6.0)
+    if column:
+        save(fig, f"static_quality_{model}_g{group}_col")
+        return True
     panel(ax, "a", "Fixed plans, WikiText-103 test")
 
     ax = axes[1]
@@ -628,6 +644,7 @@ def all_figures() -> dict:
         figures[f"codec_study_{model}_col"] = lambda m=model: fig_codec_study(m, column=True)
     for model, group in _tags(r"static_quality_(.+)_g(\d+)\.csv"):
         figures[f"static_quality_{model}_g{group}"] = lambda m=model, g=int(group): fig_static_quality(m, g)
+        figures[f"static_quality_{model}_g{group}_col"] = lambda m=model, g=int(group): fig_static_quality(m, g, True)
     for model, trace in _tags(r"serving_(.+)_(dips|walk|tight|constant)\.csv"):
         figures[f"serving_{model}_{trace}"] = lambda m=model, t=trace: fig_serving(m, t)
     return figures

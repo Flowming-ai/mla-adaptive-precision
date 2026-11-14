@@ -28,21 +28,34 @@ RESULTS = Path(os.environ.get("MLAKV_RESULTS") or REPO / "results")
 TABLES = Path(os.environ.get("MLAKV_TABLES") or REPO / "paper" / "tables")
 
 #: Rows of the static table: (configuration, label, group heading or None).
+#: (The layer-wise plans are in the figure of the three ladders.)
 STATIC_ROWS = [
     ("bf16", "exact (bfloat16)", "Uniform nested codes"),
-    ("null-read", "exact, sums in another order", None),
+    ("null-read", "null read (same values)", None),
     ("C8R8", "8 / 8 bits", None),
     ("C4R4", "4 / 4 bits", None),
     ("C2R4", "2 / 4 bits", None),
     ("C2R2", "2 / 2 bits", None),
-    ("ladder@C4R4", "ladder at the size of 4 / 4", "Layer-wise (ours)"),
-    ("ladder@C2R4", "ladder at the size of 2 / 4", None),
-    ("opt@C2R4", "static optimum at that size", None),
-    ("snapmla", "SnapMLA format (FP8 / bf16)", "Baselines"),
+    ("snapmla", "SnapMLA (FP8 / bfloat16)", "Baselines"),
     ("quantmla-rtn-C4R4", "QuantMLA-RTN 4 / 4", None),
-    ("quarot-C4R4", "QuaRot (QuantMLA's) 4 / 4", None),
+    ("quarot-C4R4", "QuantMLA's QuaRot 4 / 4", None),
     ("quantmla-rtn-C2R4", "QuantMLA-RTN 2 / 4", None),
-    ("quarot-C2R4", "QuaRot (QuantMLA's) 2 / 4", None),
+    ("quarot-C2R4", "QuantMLA's QuaRot 2 / 4", None),
+]
+
+#: Rows of the LongBench table: (configuration, label).
+LONGBENCH_ROWS = [
+    ("bf16", "exact (bfloat16)"),
+    ("C8R8", "8 / 8 bits"),
+    ("C4R8", "4 / 8 bits"),
+    ("C4R4", "4 / 4 bits"),
+    ("C2R8", "2 / 8 bits"),
+    ("C2R4", "2 / 4 bits"),
+    ("opt@C4R4", "static optimum, size of 4 / 4"),
+    ("ladder@C4R4", "ladder, size of 4 / 4"),
+    ("snapmla", "SnapMLA (FP8 / bfloat16)"),
+    ("quantmla-rtn-C4R4", "QuantMLA-RTN 4 / 4"),
+    ("quantmla-rtn-C2R4", "QuantMLA-RTN 2 / 4"),
 ]
 
 #: Rows of the serving table: (policy, label).
@@ -58,6 +71,12 @@ SERVING_ROWS = [
     ("adaptive-joint@C2R4", "\\quad no separate RoPE budget"),
     ("adaptive-nohyst@C2R4", "\\quad no hysteresis"),
 ]
+
+
+#: Shorter policy names for the table with two depths of the dips.
+DEPTH_LABELS = {"bf16": "exact", "static-C4R4": "static 4/4", "static-C2R4": "static 2/4",
+                "static-opt@C4R4": "static optimum", "adaptive@C4R4": "adaptive, floor 4/4",
+                "adaptive@C2R4": "adaptive, floor 2/4"}
 
 
 def _loss(value: float, digits: int = 4) -> str:
@@ -190,6 +209,7 @@ def table_serving_depths(model: str, low_tag: str = "_low0.2") -> bool:
     for policy, label in SERVING_ROWS:
         if not all(policy in t.index for t in stats):
             continue
+        label = DEPTH_LABELS.get(policy, label)  # seven columns: the short names
         cells = []
         for t in stats:
             r = t.loc[policy]
@@ -246,7 +266,7 @@ def table_longbench(model: str, group: int) -> bool:
              "\\begin{tabular}{@{}lr" + "r" * (len(buckets) + 1) + ("r" if paired else "") + "@{}}", "\\toprule",
              "Cache format & ratio & " + " & ".join(buckets) + " & mean"
              + (" & vs.\\ exact" if paired else "") + " \\\\", "\\midrule"]
-    for config, label, _ in STATIC_ROWS:
+    for config, label in LONGBENCH_ROWS:
         if config not in score.index:
             continue
         values = [score.loc[config, b] for b in buckets]

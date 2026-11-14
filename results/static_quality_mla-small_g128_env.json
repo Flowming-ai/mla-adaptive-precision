@@ -1,0 +1,41 @@
+{
+  "python": "3.12.15",
+  "platform": "Linux-5.14.0-570.55.1.el9_6.x86_64-x86_64-with-glibc2.34",
+  "cpu": "INTEL(R) XEON(R) PLATINUM 8562Y+",
+  "torch": "2.11.0+cu128",
+  "cuda_runtime": "12.8",
+  "triton": "3.6.0",
+  "git_commit": "035b0b5d4ee585f6d848f8b64d95eec1542efaed",
+  "git_dirty": false,
+  "gpu": "NVIDIA H200",
+  "gpu_memory_gib": 139.8,
+  "gpu_compute_capability": "9.0",
+  "gpu_sm_count": 132,
+  "nvidia_driver": [
+    "580.95.05"
+  ],
+  "latent_basis": {
+    "content": "hadamard",
+    "rope": "hadamard",
+    "seed": 0,
+    "windows": 0,
+    "tokens": 0
+  },
+  "codes": "rise",
+  "meta": {
+    "model": "models/mla-small",
+    "sensitivity": "results/sensitivity_mla-small_g128.json",
+    "split": "test",
+    "windows": 48,
+    "length": 4096,
+    "content_group": 0,
+    "recent_pages": 2,
+    "sink_pages": 1,
+    "estimator": "pooled",
+    "page_size": 64,
+    "configs": null,
+    "tag": "",
+    "windows_used": 48,
+    "skip_first": 192
+  }
+}

@@ -1,0 +1,89 @@
+{
+  "python": "3.12.15",
+  "platform": "Linux-5.14.0-570.55.1.el9_6.x86_64-x86_64-with-glibc2.34",
+  "cpu": "INTEL(R) XEON(R) PLATINUM 8562Y+",
+  "torch": "2.11.0+cu128",
+  "cuda_runtime": "12.8",
+  "triton": "3.6.0",
+  "git_commit": "b973b6cf17575c3bfde44be6f33373a213f5d4d2",
+  "git_dirty": false,
+  "gpu": "NVIDIA H200",
+  "gpu_memory_gib": 139.8,
+  "gpu_compute_capability": "9.0",
+  "gpu_sm_count": 132,
+  "nvidia_driver": [
+    "580.95.05"
+  ],
+  "latent_basis": {
+    "content": "hadamard",
+    "rope": "hadamard",
+    "seed": 0,
+    "windows": 0,
+    "tokens": 0
+  },
+  "codes": "rise",
+  "meta": {
+    "model": "models/mla-small",
+    "windows": 16,
+    "length": 2048,
+    "articles": 400,
+    "content_group": 0,
+    "recent_pages": 2,
+    "sink_pages": 1,
+    "page_size": 64,
+    "estimator": "pooled",
+    "additivity_plans": 24,
+    "seed": 0,
+    "tag": "",
+    "fresh": false,
+    "groups": {
+      "c8": {
+        "mean": -2.2660875890038796e-05,
+        "tau": 0.0,
+        "level": 0.0002789120701294367,
+        "sum_of_entries": -0.0003864355700638651,
+        "apart": []
+      },
+      "c4": {
+        "mean": 1.1147520027549924e-05,
+        "tau": 0.0,
+        "level": 0.0010216976152281117,
+        "sum_of_entries": 0.0008294107993992713,
+        "apart": []
+      },
+      "c2": {
+        "mean": 0.0002481642129063243,
+        "tau": 0.0,
+        "level": 0.022912248975865506,
+        "sum_of_entries": 0.022655882778992446,
+        "apart": [
+          9
+        ]
+      },
+      "r8": {
+        "mean": 4.279267261939321e-06,
+        "tau": 0.0,
+        "level": 8.732577677100637e-05,
+        "sum_of_entries": 0.00010231225718394185,
+        "apart": []
+      },
+      "r4": {
+        "mean": 5.358177592970582e-06,
+        "tau": 0.0,
+        "level": 0.00017723505288569615,
+        "sum_of_entries": 0.0003883107877096798,
+        "apart": []
+      },
+      "r2": {
+        "mean": 0.0006069353487071532,
+        "tau": 0.00044627342770639825,
+        "level": 0.01544213492860259,
+        "sum_of_entries": 0.015078299106924235,
+        "apart": [
+          8,
+          9
+        ]
+      }
+    }
+  }
+}

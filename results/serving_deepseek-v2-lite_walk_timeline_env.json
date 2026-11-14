@@ -1,0 +1,70 @@
+{
+  "python": "3.12.15",
+  "platform": "Linux-5.14.0-570.55.1.el9_6.x86_64-x86_64-with-glibc2.34",
+  "cpu": "INTEL(R) XEON(R) PLATINUM 8562Y+",
+  "torch": "2.11.0+cu128",
+  "cuda_runtime": "12.8",
+  "triton": "3.6.0",
+  "git_commit": "f2a842219ccd5b03eab0c6dc0a6d1ad2f65069bc",
+  "git_dirty": false,
+  "gpu": "NVIDIA H200",
+  "gpu_memory_gib": 139.8,
+  "gpu_compute_capability": "9.0",
+  "gpu_sm_count": 132,
+  "nvidia_driver": [
+    "580.95.05"
+  ],
+  "latent_basis": {
+    "content": "hadamard",
+    "rope": "hadamard",
+    "seed": 0,
+    "windows": 0,
+    "tokens": 0
+  },
+  "codes": "rise",
+  "meta": {
+    "model": "models/DeepSeek-V2-Lite",
+    "sensitivity": "results/sensitivity_deepseek-v2-lite_g512.json",
+    "policies": [
+      "bf16",
+      "static-C4R4",
+      "static-C2R4",
+      "static-opt@C4R4",
+      "adaptive@C4R4",
+      "adaptive@C2R4"
+    ],
+    "trace": "walk",
+    "requests": 200,
+    "rate": 0.0,
+    "load": 0.6,
+    "prompt_lengths": [
+      2048,
+      4096,
+      8192
+    ],
+    "output_length": 128,
+    "max_batch": 8,
+    "prefill_chunk": 2048,
+    "high": 1.0,
+    "low": 0.35,
+    "arena": 1.05,
+    "period": 6.0,
+    "duty": 0.4,
+    "seeds": [
+      0,
+      1,
+      2
+    ],
+    "content_group": 0,
+    "recent_pages": 2,
+    "sink_pages": 1,
+    "estimator": "pooled",
+    "page_size": 64,
+    "split_pages": 8,
+    "admission": "prompt",
+    "raise_patience": 64,
+    "tag": "",
+    "service_from": "results/serving_deepseek-v2-lite_dips.csv",
+    "fresh": false
+  }
+}

@@ -5,7 +5,7 @@
   "torch": "2.11.0+cu128",
   "cuda_runtime": "12.8",
   "triton": "3.6.0",
-  "git_commit": "d063773f3bcc5c67cdf34d05ff251dbea4aeff5c",
+  "git_commit": "f2a842219ccd5b03eab0c6dc0a6d1ad2f65069bc",
   "git_dirty": false,
   "gpu": "NVIDIA H200",
   "gpu_memory_gib": 139.8,

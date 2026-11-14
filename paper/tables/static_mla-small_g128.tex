@@ -1,0 +1,26 @@
+% written by experiments/make_tables.py from static_quality_mla-small_g128.csv
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Cache format & bytes/token & ratio & $\Delta$NLL \\
+\midrule
+\multicolumn{4}{@{}l}{\emph{Uniform nested codes}} \\
+exact (bfloat16) & 3{,}840 & 1.00$\times$ & -- \\
+exact{,} sums in another order & 3{,}840 & 1.00$\times$ & 0 $\pm$ 0.0001 \\
+8 / 8 bits & 1{,}968 & 1.95$\times$ & 0 $\pm$ 0.0001 \\
+4 / 4 bits & 1{,}008 & 3.81$\times$ & $+$0.0014 $\pm$ 0.0002 \\
+2 / 4 bits & 624 & 6.15$\times$ & $+$0.0214 $\pm$ 0.0005 \\
+2 / 2 bits & 528 & 7.27$\times$ & $+$0.0346 $\pm$ 0.0007 \\
+\midrule
+\multicolumn{4}{@{}l}{\emph{Layer-wise (ours)}} \\
+ladder at the size of 4 / 4 & 1{,}008 & 3.81$\times$ & $+$0.0014 $\pm$ 0.0002 \\
+ladder at the size of 2 / 4 & 624 & 6.15$\times$ & $+$0.0033 $\pm$ 0.0002 \\
+static optimum at that size & 624 & 6.15$\times$ & $+$0.0033 $\pm$ 0.0002 \\
+\midrule
+\multicolumn{4}{@{}l}{\emph{Baselines}} \\
+SnapMLA format (FP8 / bf16) & 2{,}328 & 1.65$\times$ & $+$0.0002 $\pm$ 0.0001 \\
+QuantMLA-RTN 4 / 4 & 1{,}092 & 3.52$\times$ & $+$0.0031 $\pm$ 0.0002 \\
+QuaRot (QuantMLA's) 4 / 4 & 1{,}092 & 3.52$\times$ & $+$0.0015 $\pm$ 0.0002 \\
+QuantMLA-RTN 2 / 4 & 708 & 5.42$\times$ & $+$0.0356 $\pm$ 0.0007 \\
+QuaRot (QuantMLA's) 2 / 4 & 708 & 5.42$\times$ & $+$0.0583 $\pm$ 0.0009 \\
+\bottomrule
+\end{tabular}

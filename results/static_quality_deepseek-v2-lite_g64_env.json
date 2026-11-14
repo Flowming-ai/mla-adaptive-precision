@@ -1,0 +1,57 @@
+{
+  "python": "3.12.15",
+  "platform": "Linux-5.14.0-570.55.1.el9_6.x86_64-x86_64-with-glibc2.34",
+  "cpu": "INTEL(R) XEON(R) PLATINUM 8562Y+",
+  "torch": "2.11.0+cu128",
+  "cuda_runtime": "12.8",
+  "triton": "3.6.0",
+  "git_commit": "f2a842219ccd5b03eab0c6dc0a6d1ad2f65069bc",
+  "git_dirty": false,
+  "gpu": "NVIDIA H200",
+  "gpu_memory_gib": 139.8,
+  "gpu_compute_capability": "9.0",
+  "gpu_sm_count": 132,
+  "nvidia_driver": [
+    "580.95.05"
+  ],
+  "latent_basis": {
+    "content": "hadamard",
+    "rope": "hadamard",
+    "seed": 0,
+    "windows": 0,
+    "tokens": 0
+  },
+  "codes": "rise",
+  "meta": {
+    "model": "models/DeepSeek-V2-Lite",
+    "sensitivity": "results/sensitivity_deepseek-v2-lite_g64.json",
+    "split": "test",
+    "windows": 48,
+    "length": 4096,
+    "content_group": 64,
+    "recent_pages": 2,
+    "sink_pages": 1,
+    "estimator": "pooled",
+    "page_size": 64,
+    "configs": [
+      "bf16",
+      "null-read",
+      "C8R16",
+      "C8R8",
+      "C4R8",
+      "C4R4",
+      "C2R8",
+      "C2R4",
+      "C2R2",
+      "opt@C4R4",
+      "ladder@C4R4",
+      "opt@C2R8",
+      "ladder@C2R8",
+      "flat-ladder@C2R8",
+      "ladder@C2R4"
+    ],
+    "tag": "",
+    "windows_used": 48,
+    "skip_first": 192
+  }
+}
