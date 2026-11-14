@@ -180,9 +180,9 @@ the increase $x_\ell$ when only that layer is stored at 2~bits. The model
 computes in bfloat16: a \emph{null read}, which reads the same values but forms
 the attention sums in another order, already changes the loss of 98\% of the
 tokens (Sec.~\ref{sec:fixed}), so all increases are taken against a null read.
-Most single-layer entries are smaller than their standard error $s_\ell$, and an
-allocator that reads them one by one selects the layers whose errors happened to
-be negative \cite{optimizerscurse}. We pool instead: a random-effects model
+Most single-layer increases are within two standard errors $s_\ell$ of zero, and
+an allocator that reads them one by one selects the layers whose errors happened
+to be negative \cite{optimizerscurse}. We pool instead: a random-effects model
 \cite{dersimonian} estimates the variance $\tau^2$ between the layers of a path,
 taken as zero unless Cochran's test rejects equality at the 1\% level; an entry
 becomes $\mu+\frac{\tau^2}{\tau^2+s_\ell^2}(x_\ell-\mu)$, entries more than three
