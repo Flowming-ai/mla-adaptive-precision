@@ -90,8 +90,13 @@ def rung_for_bytes(ladder, num_layers, geometry, target_bytes: float) -> int:
     return len(ladder)
 
 
+def uses_table(policy: str) -> bool:
+    """Whether a policy allocates with the sensitivity table (and so changes when the table does)."""
+    return policy.partition("@")[0] in ("static-opt", "static-ladder", "adaptive", "adaptive-nohyst")
+
+
 def build_policy(name: str, cache, geometry, table, num_layers: int, base: ControllerConfig,
-                 estimator: str = "pooled"):
+                 estimator: str = "profile"):
     """Return a controller implementing the policy ``name`` (see the module docstring).
 
     ``estimator`` selects how the sensitivity table is read wherever a policy
@@ -176,7 +181,7 @@ def main() -> None:
                     help="content coordinates per scale; 0 = one scale per token (folded kernel)")
     ap.add_argument("--recent-pages", type=int, default=2)
     ap.add_argument("--sink-pages", type=int, default=1)
-    ap.add_argument("--estimator", default="pooled", choices=ESTIMATORS,
+    ap.add_argument("--estimator", default="profile", choices=ESTIMATORS,
                     help="how the policies read the sensitivity table")
     ap.add_argument("--page-size", type=int, default=64)
     ap.add_argument("--split-pages", type=int, default=8)
@@ -192,7 +197,10 @@ def main() -> None:
     # State of an interrupted experiment with the same settings, if there is one.
     tag = f"{model_tag(args.model)}_{args.trace}{args.tag}"
     state_path = RESULTS / f"serving_{tag}_state.pt"
-    settings = {k: v for k, v in sorted(vars(args).items()) if k not in ("policies", "seeds", "fresh")}
+    # Arguments that every run depends on.  The sensitivity table and the way it
+    # is read concern only the policies that allocate with it (see below).
+    settings = {k: v for k, v in sorted(vars(args).items())
+                if k not in ("policies", "seeds", "fresh", "sensitivity", "estimator")}
     state = {"settings": settings, "service": None, "rows": {}, "timeline": {}, "tokens": {}}
     if state_path.exists() and not args.fresh:
         previous = torch.load(state_path, weights_only=False)
@@ -208,16 +216,30 @@ def main() -> None:
     table = SensitivityTable.load(args.sensitivity) if args.sensitivity else None
     check_same_basis(table, model)
     # What the saved runs must also share with this one: the basis and the
-    # rounding rule of the cache, and the sensitivity table itself (its file
-    # name does not change when it is measured again).
-    storage = {"latent_basis": model.latent_basis_meta, "codes": "tread" if geometry.tread else "rise",
-               "sensitivity_table": file_digest(args.sensitivity) if args.sensitivity else None}
+    # rounding rule of the cache.
+    storage = {"latent_basis": model.latent_basis_meta, "codes": "tread" if geometry.tread else "rise"}
     if not recorded_settings_agree(state["settings"], storage):
         if state["tokens"]:
-            print("the saved runs used another latent basis, rounding rule or sensitivity table: "
-                  "starting again", flush=True)
+            print("the saved runs used another latent basis or rounding rule: starting again", flush=True)
         state = {"settings": settings, "service": None, "rows": {}, "timeline": {}, "tokens": {}}
     state["settings"].update(storage)
+    # The sensitivity table (identified by its content: the file name does not
+    # change when it is measured again) and the estimator decide the ladders
+    # and the static optima.  If either differs from the saved runs, the runs of
+    # the policies that use them are repeated; the exact cache, the uniform
+    # plans and the ladders without sensitivities are kept.
+    allocation = {"sensitivity_table": file_digest(args.sensitivity) if args.sensitivity else None,
+                  "estimator": args.estimator}
+    saved = state.get("allocation") or {k: state["settings"].get(k) for k in allocation}  # (older records)
+    if saved != allocation:
+        stale = [key for key in state["rows"] if uses_table(key[0])]
+        for key in stale:
+            for part in ("rows", "timeline", "tokens"):
+                state[part].pop(key, None)
+        if stale:
+            print(f"the sensitivity table or the estimator changed: {len(stale)} runs of the policies "
+                  "that allocate with it are repeated", flush=True)
+    state["allocation"] = allocation
     docs = documents_for(model, tokenizer, "test")
     stream = [torch.cat(docs)]  # one long token stream; requests are windows of it
 

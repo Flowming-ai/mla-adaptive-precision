@@ -27,17 +27,32 @@ happened to be negative (the "winner's curse"), and its plans come out worse
 than plans that ignore the table.  And a sum of ``L`` single-item entries
 carries ``L`` errors, whereas one run with all layers lowered carries one.
 
-:meth:`SensitivityTable.pooled` therefore estimates every group of entries (one
-path, one width, all layers) as a whole: the mean of the group is the jointly
-measured level divided by ``L``, and a layer departs from that mean only as far
-as the data show that layers differ (the factor of a random-effects model,
-``tau^2 / (tau^2 + s_l^2)`` with the between-layer variance ``tau^2`` and the
-error variance ``s_l^2`` of the entry).  A group in which no difference between
-layers is established (Cochran's test) becomes flat, and the ladder then lowers
-its layers in their natural order; a group with real differences keeps them.  A layer that
-stands clearly apart from its group (one layer of the small model costs sixty
-times the group's typical value) is not part of the fit and stays what it was
-measured to be.
+The estimates therefore combine two kinds of measurement
+(:func:`allocation_table`, estimator ``"profile"``):
+
+* *How much a width costs* is taken from the levels: every path and width
+  lowered in all layers at once.
+* *Where it costs* is taken from the entries of the lowest width only, the one
+  at which entries are large enough to be measured.  They are pooled
+  (:meth:`SensitivityTable.pooled`): a layer departs from the mean of its group
+  only as far as the data show that layers differ (the factor of a
+  random-effects model, ``tau^2 / (tau^2 + s_l^2)`` with the between-layer
+  variance ``tau^2`` and the error variance ``s_l^2`` of the entry; ``tau^2``
+  is zero unless Cochran's test establishes a difference), a layer that stands
+  clearly above its group is kept as measured (one layer of the small model
+  costs sixty times the typical value), and the mean of the group is the level
+  divided by ``L``.  The estimates of the lowest width give every layer its
+  share of the loss of its path, and the levels of the other widths are
+  distributed over the layers in those shares.
+
+The reasoning behind one profile for all widths: while the quantisation error
+is small, the loss a layer adds is its curvature times the error variance, so
+two widths differ by a factor that is common to all layers.  Pooling every
+width on its own (estimator ``"pooled"``) cannot see that the layer that is
+costly at 2 bits is also the costly one at 4 bits, and needs three times the
+measurements; reading every entry on its own (``"ucb"``) is the selection
+effect described above.  ``experiments/estimator_check.py`` compares the
+readings on held-out text.
 
 Allocators
 ----------
@@ -391,19 +406,24 @@ def chi_square_quantile(df: int, upper: float) -> float:
 
 
 #: How the allocators turn a measured table into the numbers they optimise.
-ESTIMATORS = ("pooled", "profile", "ucb", "raw")
+ESTIMATORS = ("profile", "pooled", "ucb", "raw")
 
 #: Pooling sets an entry apart from its group when it is more than this many
 #: standard deviations (measurement error and spread of the group) above the mean.
 LIMIT = 3.0
 
 
-def allocation_table(table: SensitivityTable, estimator: str = "pooled") -> SensitivityTable:
+def allocation_table(table: SensitivityTable, estimator: str = "profile") -> SensitivityTable:
     """The table an allocator works with.
 
-    ``"pooled"``  :meth:`SensitivityTable.pooled` (the method of this project);
-    ``"profile"`` the same with one layer profile per path, taken from the
-                  lowest width (``share_profile``);
+    ``"profile"`` pooled estimates of the 2-bit entries give every layer its
+                  share of a path's loss, and the levels of the other widths
+                  are distributed in those shares
+                  (:meth:`SensitivityTable.pooled` with ``share_profile``; the
+                  method of this project.  A table without levels is read as
+                  with ``"pooled"``);
+    ``"pooled"``  every width pooled on its own (:meth:`SensitivityTable.pooled`;
+                  needs the single-item entries of all widths; ablation);
     ``"ucb"``     every entry on its own, charged two standard errors
                   (:meth:`SensitivityTable.conservative`; ablation);
     ``"raw"``     the measured means, made monotone (for tables without errors).
@@ -428,7 +448,7 @@ def optimal_static_plan(
     budget_bytes_per_token: float,
     allowed_bits: Sequence[int] = BITS,
     quantum: int = 2,
-    estimator: str = "pooled",
+    estimator: str = "profile",
 ) -> Plan:
     """Plan with the smallest predicted loss whose size is within the budget.
 
@@ -530,7 +550,7 @@ def demotion_ladder(
     geometry: CacheGeometry,
     allowed_bits: Sequence[int] = BITS,
     min_bits: dict[str, int] | None = None,
-    estimator: str = "pooled",
+    estimator: str = "profile",
 ) -> list[Step]:
     """All demotion steps of all items, cheapest (loss per byte) first.
 

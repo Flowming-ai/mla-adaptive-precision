@@ -30,7 +30,7 @@ Families
     The ladder without sensitivities (all layers of a path together), the same
     with both paths of a layer always lowered together, and the calibrated
     ladder built from the single-item entries one by one (each charged two
-    standard errors) instead of the pooled estimates.
+    standard errors) instead of the estimates of the project.
 
 ``snapmla``  (baseline)
     The cache format of SnapMLA: content latent as per-token scaled FP8
@@ -161,7 +161,7 @@ def build_configs(
     sink_pages: int = 1,
     page_size: int = 64,
     names: Sequence[str] | None = None,
-    estimator: str = "pooled",
+    estimator: str = "profile",
     bases: Sequence | None = None,
     gains: Sequence[torch.Tensor] | None = None,
     seed: int = 0,

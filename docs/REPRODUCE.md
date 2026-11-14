@@ -65,7 +65,7 @@ uv run python scripts/prepare_data.py --tokenizer models/DeepSeek-V2-Lite --full
 | `deepseek-ai/DeepSeek-V2-Lite-Chat` | `85864749cd611b4353ce1decdb286193298f64c7` |
 
 The small model is trained by the pipeline itself
-(`scripts/train_small.py`, about 60 M parameters, WikiText-103 training split,
+(`scripts/train_small.py`, 89 M parameters, WikiText-103 training split,
 windows of 4,096 tokens).
 
 ## 4. Experiments
@@ -85,7 +85,7 @@ the top of each script describes its output columns and options.
 | Effect of the storage format on attention, per layer | `experiments/attention_shift.py --model models/DeepSeek-V2-Lite` | `attention_shift_<model>.csv` |
 | Perplexity of fixed configurations (test split) | `make static` | `static_quality_*.csv` |
 | LongBench-E by length bucket | `experiments/longbench_eval.py --model models/DeepSeek-V2-Lite-Chat` | `longbench_*.csv`, `*_preds.jsonl` |
-| Serving under a changing budget | `make serving` | `serving_*.csv`, `*_timeline.csv`, `*_tokens.pt` |
+| Serving under a changing budget | `make serving` | `serving_*.csv`, `*_timeline.csv` (and `*_state.pt`, `*_tokens.pt` for continuing a run; not published) |
 
 All scripts accept `--model tiny-random`, a randomly initialised miniature
 model, to check that a script runs end to end in seconds. Numbers obtained with
@@ -114,7 +114,7 @@ touch $MLAKV_ROOT/READY_main                                  # the job only sta
 A pipeline is a list of stages. Each stage has its own log file
 (`logs/<job>/<stage>.pass<n>.log`) and its exit code is appended to
 `logs/<job>/status.txt`. A stage that ended with exit code 0 leaves a marker in
-`done/<pipeline>/` and is skipped when the pipeline runs again, so a job that
+`done/<pipeline>.<generation>/` and is skipped when the pipeline runs again, so a job that
 hit its time limit is simply resubmitted. The long experiments (serving,
 LongBench) additionally save after every run and continue from there. A stage
 is locked while a job runs it, so a second job submitted for the same pipeline
@@ -142,3 +142,12 @@ repetitions after warm-up. In the serving experiment the arrival rate and the
 period of the budget trace are derived from a service time that is measured
 once at the start; the value is stored in the result file (`service_s`) and
 re-used when an interrupted experiment is continued.
+
+Losses are deterministic on one GPU model (repeated runs of the design studies
+and of the static evaluation on the H200 gave identical numbers) but not across
+GPU models (the same check on the H200 and on the RTX 5060 Ti differs), and not
+between two code paths that form the same sums in another order: the model
+computes in bfloat16, and such a change alone moves the mean loss of the test
+split by about 0.0003 nats (the `null-read` row of every static table). A
+reproduction on another GPU should agree with the published losses to within
+that amount, not to the last digit.

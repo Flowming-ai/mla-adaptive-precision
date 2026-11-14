@@ -2,8 +2,8 @@
 # Main pipeline on DeepSeek-V2-Lite, one GPU.  Order = importance: the tests
 # and the experiments behind the central claims come first, ablations and
 # extensions of the same experiments (more seeds, other budget levels) last.
-GENERATION=4  # calibration against null reads, with levels and pooled estimates; earlier generations:
-              # no basis, basis for the content path only, entry-by-entry sensitivity estimates
+GENERATION=5  # allocation from levels and one pooled layer profile per path; earlier generations: no basis,
+              # basis for the content path only, entry-by-entry estimates, every width pooled on its own
 source "$(dirname "$0")/common.sh"
 
 # The stages are inside a function because bash reads a script while it runs
@@ -29,6 +29,14 @@ pipeline() {
     # rows and the layer-wise plans at three budgets.
     FEW="bf16 null-read C8R16 C8R8 C4R8 C4R4 C2R8 C2R4 C2R2 opt@C4R4 ladder@C4R4 opt@C2R8 ladder@C2R8 flat-ladder@C2R8 ladder@C2R4"
 
+    # Stages whose result does not involve the estimator are not repeated for a
+    # generation that only changed how the sensitivity table is read.  The
+    # calibration stages run again: they find their tables and only rewrite the
+    # files derived from them.
+    for S in basis ref_check e2e_decode codec_study attention_shift; do
+        [ -e "$ROOT/done/main.4/$S" ] && touch "$DONE/$S"
+    done
+
     stage tests          $PY -m pytest tests -p no:cacheprovider
     stage tests_$OTHER   env MLAKV_CODES=$OTHER $PY -m pytest tests -p no:cacheprovider
 
@@ -47,15 +55,16 @@ pipeline() {
     # (about eighty, half a minute each).
     after basis && stage calib_g$N      $PY experiments/calibrate.py --model $MODEL --content-group $G --windows 64 --length 2048
     after calib_g$N && stage static_g$N $PY experiments/static_quality.py --model $MODEL --content-group $G --sensitivity $SENS --windows 48
-    # How the allocators read the table (pooled estimates, with or without the
-    # test for differences between layers, entry by entry, not at all): the
-    # resulting ladders on held-out windows of the training split.
+    # How the allocators read the table (one layer profile per path, every width
+    # pooled on its own with or without the test for differences between layers,
+    # entry by entry, not at all): the resulting ladders on held-out windows of
+    # the training split.
     after calib_g$N && stage estimator_check $PY experiments/estimator_check.py --model $MODEL --content-group $G --sensitivity $SENS
-    # The same ladder budgets on the test split for the variant of the estimator
-    # that takes one layer profile per path from the 2-bit entries.
+    # The same ladder budgets on the test split when every width is pooled on its
+    # own (the reading that needs the entries of all widths).
     LADDERS="ladder@C8R16 ladder@C8R8 ladder@f40 ladder@f33 ladder@C4R8 ladder@C4R4 ladder@f22 ladder@f19 ladder@C2R8 ladder@f16 ladder@C2R4"
-    after calib_g$N && stage static_profile $PY experiments/static_quality.py --model $MODEL --content-group $G --sensitivity $SENS \
-        --windows 48 --estimator profile --tag _profile --configs bf16 null-read $LADDERS
+    after calib_g$N && stage static_perwidth $PY experiments/static_quality.py --model $MODEL --content-group $G --sensitivity $SENS \
+        --windows 48 --estimator pooled --tag _perwidth --configs bf16 null-read $LADDERS
 
     # Full decode step and the share spent reading the cache, with profiler traces.
     after basis && stage e2e_decode     $PY experiments/e2e_decode.py --model $MODEL --content-group $G \
