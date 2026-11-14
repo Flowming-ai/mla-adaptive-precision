@@ -30,13 +30,14 @@ What is implemented:
 * **Triton kernels** that read any mixture of 16/8/4/2-bit pages
   (de-quantisation in registers, scale folding, split-and-merge softmax) and
   convert pages. They run on any CUDA GPU.
-* **Calibration and allocation.** Measured loss increase per layer, cache path
-  and bit width, taken against a *null read* that carries the numerical noise
-  of the bfloat16 model without quantising anything, and pooled over the layers
-  where the layers do not differ detectably (a table of noisy entries read one
-  by one produces worse plans than no table). The exact static allocation for a
-  byte budget; a nested *demotion ladder* for online use in which the content
-  latent and the RoPE key have separate budgets.
+* **Calibration and allocation.** Loss increases are measured against a *null
+  read* that carries the numerical noise of the bfloat16 model without
+  quantising anything: per cache path and bit width for all layers at once,
+  and per layer at 2 bits, pooled over layers that do not differ detectably (a
+  table of noisy entries read one by one produces worse plans than no table).
+  The exact static allocation for a byte budget; a nested *demotion ladder* for
+  online use in which the content latent and the RoPE key have separate
+  budgets.
 * **An online controller and a serving engine** with admission, pre-emption and
   a measured clock, to compare precision policies under a fluctuating budget by
   tail latency and next-token loss.
@@ -163,21 +164,24 @@ without the protected window the 4 / 4 plan loses 0.0048 instead of 0.0017.
 **3. Calibration against noise, and the demotion ladder**
 (`results/sensitivity_*.json`, `estimates_*.csv`, `estimator_check_*.csv`).
 
-![Three ladders and the pooled estimates](figures/static_quality_deepseek-v2-lite_g512.png)
+![Three ladders and the estimates behind ours](figures/static_quality_deepseek-v2-lite_g512.png)
 
 Of the 162 entries of the sensitivity table, 115 are smaller than two of their
 standard errors. A ladder built from the entries one by one is worse than a
 ladder that ignores the table at every cache size down to 22% of the exact
 cache (orange against grey in panel a): of many layers that do not differ, it
-picks those whose errors were negative. The pooled estimates (panel b) give a
-ladder that coincides with the one without sensitivities down to 28% and loses
-28 to 41% less between 25% and 16% (0.0012 against 0.0017 nats at the size of
-the 4 / 4 plan, 0.0056 against 0.0096 at the size of the 2 / 8 plan). What
-differs at every width is the two paths: per byte saved, the last step of the
-RoPE key costs about a hundred times as much as the last step of the content
-latent, and a ladder that lowers both paths of a layer together loses 0.145
-nats where the calibrated one loses 0.0056. The estimator was chosen on
-held-out windows of the training split, not on the test split.
+picks those whose errors were negative. Our estimates take *how much* a width
+costs from one run with all layers lowered, and *where* from the 2-bit entries
+only, pooled over layers that do not differ detectably (panel b). The ladder
+built from them stays within the resolution of the ladder without
+sensitivities down to 28% of the exact cache and loses 15 to 42% less between
+25% and 16% (0.0023 against 0.0039 nats at 22%, 0.0056 against 0.0096 at the
+size of the 2 / 8 plan). What differs at every width is the two paths: per
+byte saved, the last step of the RoPE key costs about a hundred times as much
+as the last step of the content latent, and a ladder that lowers both paths of
+a layer together loses 0.145 nats where the calibrated one loses 0.0056. How
+the table is read was chosen on held-out windows of the training split, not on
+the test split (`docs/DESIGN.md`, Section 6.1).
 
 **4. Read latency of the cache kernels** (one layer, widths of DeepSeek-V2-Lite;
 `results/kernel_latency_*.csv`).

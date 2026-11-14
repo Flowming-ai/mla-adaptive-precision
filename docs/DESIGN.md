@@ -376,79 +376,98 @@ sums of the entries agree with them within these errors except for the RoPE
 key at 2 bits, where lowering all layers together costs 1.4 times the sum of
 the single layers (0.103 against 0.076).
 
-**Pooled estimates** (`SensitivityTable.pooled`). Most entries are smaller
-than their own standard error. An allocator that reads such a table entry by
-entry prefers, of all layers, those whose errors happened to be negative: the
+**Estimates: how much from the levels, where from one pooled profile**
+(`allocation_table`, estimator `profile`). Most entries are smaller than their
+own standard error. An allocator that reads such a table entry by entry
+prefers, of all layers, those whose errors happened to be negative: the
 smallest of `L` noisy numbers is too small on average (the winner's curse).
 For DeepSeek-V2-Lite 115 of the 162 entries are smaller than two of their
 standard errors (113 of the 135 that are not 2-bit RoPE entries), and a ladder
 built entry by entry, with two standard errors added to each (`nopool-ladder`
 rows of the static table), is worse than the ladder that ignores the table at
-four of five budgets, by 0.0012 to 0.0020 nats: more than the whole cost of
-storing everything at 4 bits (0.0017). The estimates the allocators use are
-therefore formed per group of entries (one path, one width, all layers):
+every cache size down to 22% of the exact cache, by up to 0.0020 nats: more
+than the whole cost of storing everything at 4 bits (0.0017). The estimates the
+allocators use are formed differently:
 
-1. a random-effects model `x_l = mu + u_l + e_l` is fitted to the entries
-   `x_l` with their standard errors `s_l` (`Var e_l = s_l^2`); the
+1. *How much a width costs* is the level: one run, one error.
+2. *Where it costs* is taken from the entries of the lowest width, 2 bits, the
+   only width at which entries are large enough to be measured. A
+   random-effects model `x_l = mu + u_l + e_l` is fitted to the entries `x_l`
+   of a path with their standard errors `s_l` (`Var e_l = s_l^2`). The
    between-layer variance `tau^2 = Var u_l` is the moment estimate of
-   DerSimonian and Laird, and it is taken as zero unless the layers differ
-   significantly (Cochran's test at the 1% level). The moment estimate alone
-   is positive in almost half of all groups of identical layers, and what it
-   lets through is noise again;
-2. every entry is shrunk towards the mean,
-   `mu + tau^2 / (tau^2 + s_l^2) (x_l - mu)`: a group in which the layers do
-   not differ detectably (`tau = 0`) becomes flat, a group with real
-   differences keeps them;
-3. an entry more than three standard deviations `sqrt(s_l^2 + tau^2)` above
+   DerSimonian and Laird, taken as zero unless the layers differ significantly
+   (Cochran's test at the 1% level; the moment estimate alone is positive in
+   almost half of all groups of identical layers, and what it lets through is
+   noise again). Every entry is shrunk towards the mean,
+   `mu + tau^2 / (tau^2 + s_l^2) (x_l - mu)`.
+3. An entry more than three standard deviations `sqrt(s_l^2 + tau^2)` above
    the mean is set apart, kept as measured, and the model is fitted again
-   without it. (One layer of the small model costs sixty times the typical
-   value of its group. The normal model has no place for it and would pull it
-   into the group.)
-4. the group is moved so that its mean is the level divided by `L`;
-5. the estimates are made non-negative and non-decreasing as bits are removed.
+   without it. (One layer of the small model carries 86% of the 2-bit loss of
+   its path. The normal model has no place for it and would pull it into the
+   group.)
+4. The group is moved so that its mean is the 2-bit level divided by `L`.
+5. These 2-bit estimates give every layer its share of the loss of its path;
+   the 4-bit and 8-bit levels are distributed over the layers in the same
+   shares. The reasoning: while the quantisation error is small, the loss a
+   layer adds is its curvature times the error variance, so two widths differ
+   by a factor that is common to all layers.
+6. The estimates are made non-negative and non-decreasing as bits are removed.
 
+Only the levels (six runs and a null read) and the 2-bit entries (`2 L` runs
+and `L` null reads) enter; the 4- and 8-bit entries are measured for the
+comparisons below and are not needed by the method.
 `results/estimates_<model>_g<G>.csv` lists every entry next to its estimate.
+
 The additive model "loss of a plan = sum of its items" is checked on mixed
-plans and on held-out windows (`check_additivity`), with the sum of the pooled
+plans and on held-out windows (`check_additivity`), with the sum of the
 estimates and, for comparison, the sum of the raw entries. For
 DeepSeek-V2-Lite and the ten plans the allocators chose at compression ratios
-from 1.3 to 7.0, the pooled prediction misses the loss measured on held-out
-windows by 0.0002 nats on average and by 0.0006 at most (the sum of the raw
-entries by 0.0003 and 0.0007, with a negative prediction for three plans). At
-the end of the ladder, with both paths at 2 bits in all layers, the loss is
-0.136 where the estimates add up to 0.111 and the raw entries to 0.083: there
-the two paths interact, and the additive model is too optimistic. For 24
-random plans, in which a quarter of the layers store 2-bit RoPE keys, the
-pooled estimates predict a fifth too much (median measured / predicted 0.81:
-they are fixed to the level, i.e. to all layers at once), the raw sums an
-eighth too little (1.14).
+from 1.3 to 7.0, the estimates miss the loss measured on held-out windows by
+0.0002 nats on average and by 0.0009 at most (the sum of the raw entries by
+0.0004 and 0.0008, with a negative prediction for two plans). At the end of the
+ladder, with both paths at 2 bits in all layers, the loss is 0.136 where the
+estimates add up to 0.111 and the raw entries to 0.083: there the two paths
+interact, and the additive model is too optimistic. For 24 random plans, in
+which a quarter of the layers store 2-bit RoPE keys, the estimates predict a
+fifth too much (median measured / predicted 0.81: they are fixed to the level,
+i.e. to all layers at once), the raw sums an eighth too little (1.14).
 
-How the estimates are formed was decided on the same held-out windows, not on
-the test split (`experiments/estimator_check.py`, `results/estimator_check_*.csv`):
-the ladders of four readings of the table are cut at twelve budgets and the
-plans are measured. For DeepSeek-V2-Lite, in nats per token (standard errors
-0.00015 to 0.0005):
+How the table is read was decided on the same held-out windows, not on the
+test split (`experiments/estimator_check.py`, `results/estimator_check_*.csv`):
+the ladders of five readings are cut at twelve budgets and the plans are
+measured. For DeepSeek-V2-Lite, in nats per token (standard errors 0.00015 to
+0.0005):
 
-| Cache size | pooled | pooled, no test | entry by entry | table ignored |
-|---|---|---|---|---|
-| 50% (8 / 8 bits) | 0.0000 | +0.0004 | +0.0010 | 0.0000 |
-| 28% (4 / 8) | +0.0004 | +0.0008 | +0.0016 | +0.0004 |
-| 25% (4 / 4) | +0.0010 | +0.0014 | +0.0024 | +0.0016 |
-| 22% | +0.0022 | +0.0020 | +0.0031 | +0.0031 |
-| 19% | +0.0028 | +0.0031 | +0.0039 | +0.0054 |
-| 17% (2 / 8) | +0.0041 | +0.0036 | +0.0054 | +0.0066 |
-| 16% | +0.0057 | +0.0052 | +0.0066 | +0.0079 |
-| 14% (2 / 4) | +0.0085 | +0.0085 | +0.0088 | +0.0085 |
+| Cache size | levels and profile | every width pooled | ... without Cochran's test | entry by entry | table ignored |
+|---|---|---|---|---|---|
+| 50% (8 / 8 bits) | 0.0000 | 0.0000 | +0.0004 | +0.0010 | 0.0000 |
+| 40% | +0.0001 | +0.0001 | +0.0003 | +0.0014 | +0.0001 |
+| 28% (4 / 8) | +0.0004 | +0.0004 | +0.0008 | +0.0016 | +0.0004 |
+| 25% (4 / 4) | +0.0012 | +0.0010 | +0.0014 | +0.0024 | +0.0016 |
+| 22% | +0.0020 | +0.0022 | +0.0020 | +0.0031 | +0.0031 |
+| 19% | +0.0028 | +0.0028 | +0.0031 | +0.0039 | +0.0054 |
+| 17% (2 / 8) | +0.0041 | +0.0041 | +0.0036 | +0.0054 | +0.0066 |
+| 16% | +0.0057 | +0.0057 | +0.0052 | +0.0066 | +0.0079 |
+| 14% (2 / 4) | +0.0085 | +0.0085 | +0.0085 | +0.0088 | +0.0085 |
 
-The pooled estimates are the best reading, or within one standard error of the
-best, at 10 of the 12 budgets. Down to the size of the 4 / 8 plan they give
-the same plans as the ladder that ignores the table (no layer differences are
-established there, so there is nothing to follow); between 25% and 16% they
-lower its loss by 28 to 49%. Reading the table entry by entry is worse than
-ignoring it at 7 of 11 budgets. Without Cochran's test the estimates are
-slightly better at three tight budgets (by about one standard error) and
-worse at the six wide ones (by about two); the version with the test was
-adopted because it cannot do worse than the ladder that ignores the table.
+| Best reading, or within one standard error of it | levels and profile | every width pooled | ... without the test | entry by entry | table ignored |
+|---|---|---|---|---|---|
+| DeepSeek-V2-Lite (12 budgets) | 10 | 10 | 7 | 2 | 7 |
+| small model (12 budgets) | 11 | 7 | 7 | 9 | 5 |
+
+Reading the table entry by entry is worse than ignoring it at 7 of 11 budgets
+on DeepSeek-V2-Lite. Pooling every width on its own (the second column, which
+needs the entries of all three widths) is as good as the profile on this
+model, where the layers do not differ at 4 and 8 bits anyway, and worse on the
+small model: it cannot see that the layer that is costly at 2 bits is also the
+costly one at 4 bits, and on the test split it loses 0.0014 nats at the size
+of the 4 / 4 plan where the profile loses 0.0006 (`static_quality_*_perwidth.csv`).
+Without Cochran's test the estimates are slightly better at three tight budgets
+(by about one standard error) and worse at the six wide ones (by about two).
+The profile was adopted: it is at least as good on both models and needs a
+third of the measurements. Between 25% and 16% of the exact cache it lowers
+the loss of the ladder that ignores the table by 26 to 48% on held-out text
+(15 to 42% on the test split).
 
 ### 6.2 Static allocation (baseline)
 
@@ -456,10 +475,11 @@ adopted because it cannot do worse than the ladder that ignores the table.
 programming: the best plan for a fixed bytes-per-token budget under the
 additive model. This is the strongest form of "static sensitivity allocation".
 
-Both allocators (this one and the ladder below) read the pooled estimates.
-`estimator="ucb"` selects the earlier rule instead, every entry on its own with
-two standard errors added (`SensitivityTable.conservative`); the
-`nopool-ladder@...` rows of the static table are built with it.
+Both allocators (this one and the ladder below) read the estimates of 6.1.
+`estimator="pooled"` pools every width on its own; `estimator="ucb"` is the
+earliest rule, every entry on its own with two standard errors added
+(`SensitivityTable.conservative`), with which the `nopool-ladder@...` rows of
+the static table are built.
 
 ### 6.3 The demotion ladder (ours)
 

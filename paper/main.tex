@@ -48,7 +48,7 @@ quantizer of QuantMLA at larger sizes. A demotion ladder orders, per layer and
 path, which precision to give up first. Its calibration meets the numerical
 noise of a bfloat16 model: most sensitivities are smaller than their error and,
 read one by one, give worse plans than no table; pooled over layers they lower
-the loss by 28--41\% where the cache is below a quarter of its size. Under a
+the loss by up to 42\% where the cache is below a quarter of its size. Under a
 budget that dips to 35\%, the adaptive cache removes all pre-emptions and cuts
 the 95th-percentile time to first token from 21~s to 4.5~s at 0.0013~nats, a
 ninth of the loss of a cache held at that precision. Low-precision pages are
@@ -174,30 +174,31 @@ coordinates, and with one scale per token the multiplication by the scale is
 multiply per cached number.
 
 \subsection{Calibration, static optimum and demotion ladder}
-For every item $(\ell,p)$, layer $\ell$ and path $p$, and every reduced width
-$b$ we measure the loss increase $\Delta_{\ell,p}(b)$ on calibration text when
-only that item is stored at $b$ bits, paired per token. The model computes in
-bfloat16: a \emph{null read}, which reads the same values but forms the
-attention sums in another order, already changes the loss of 98\% of the tokens
-(Sec.~\ref{sec:fixed}), so entries are measured against a null read of the same
-layer. Most entries are smaller than their standard error $s_\ell$, and an
+On calibration text we measure, paired per token, the loss increase $L_p(b)$ of
+storing path $p$ at $b$ bits in \emph{all} layers, and for every layer $\ell$
+the increase $x_\ell$ when only that layer is stored at 2~bits. The model
+computes in bfloat16: a \emph{null read}, which reads the same values but forms
+the attention sums in another order, already changes the loss of 98\% of the
+tokens (Sec.~\ref{sec:fixed}), so all increases are taken against a null read.
+Most single-layer entries are smaller than their standard error $s_\ell$, and an
 allocator that reads them one by one selects the layers whose errors happened to
-be negative \cite{optimizerscurse}. We pool instead: for each path and width
-a random-effects model \cite{dersimonian} estimates the variance $\tau^2$
-between layers, taken as zero unless Cochran's test rejects equality at the 1\%
-level; an entry $x_\ell$ becomes $\mu+\frac{\tau^2}{\tau^2+s_\ell^2}(x_\ell-\mu)$,
-entries more than three standard deviations above the mean $\mu$ are kept as
-measured, and the mean of the group is set to the loss of lowering \emph{all}
-layers at once, which one run measures with one error instead of $L$. This
-estimator was chosen on held-out calibration text. Assuming additivity, the best
-\emph{static} plan for a bytes-per-token budget is a multiple-choice knapsack,
-solved exactly by dynamic programming: the strongest form of the layer-wise
-allocations of \cite{kvtuner,multialloc}. An online controller cannot use these
-optima, because moving between the optima of two budgets may require raising the
-precision of stored tokens. We therefore order all single demotion steps by loss
-increase per byte saved, on the lower convex hull of each item's size--loss
-curve; the plans along this \emph{demotion ladder} are nested and coincide with
-the static optima on convex curves.
+be negative \cite{optimizerscurse}. We pool instead: a random-effects model
+\cite{dersimonian} estimates the variance $\tau^2$ between the layers of a path,
+taken as zero unless Cochran's test rejects equality at the 1\% level; an entry
+becomes $\mu+\frac{\tau^2}{\tau^2+s_\ell^2}(x_\ell-\mu)$, entries more than three
+standard deviations above the mean $\mu$ are kept as measured, and the mean is
+set to $L_p(2)/L$, which one run measures with one error instead of $L$. The
+result gives every layer its share of the loss of its path, and $L_p(4)$ and
+$L_p(8)$ are distributed in the same shares. This estimator was chosen on
+held-out calibration text. Assuming additivity, the best \emph{static} plan for
+a bytes-per-token budget is a multiple-choice knapsack, solved exactly by
+dynamic programming: the strongest form of the layer-wise allocations of
+\cite{kvtuner,multialloc}. An online controller cannot use these optima, because
+moving between the optima of two budgets may require raising the precision of
+stored tokens. We therefore order all single demotion steps by loss increase per
+byte saved, on the lower convex hull of each item's size--loss curve; the plans
+along this \emph{demotion ladder} are nested and coincide with the static optima
+on convex curves.
 
 \subsection{Online controller}
 The controller keeps one integer, the number of ladder rungs in force. The page
@@ -287,8 +288,9 @@ QuantMLA loses 0.0067 and 0.025, and with the QuaRot rotations 0.0027 and 0.049.
 RoPE keys at 2~bits cost 0.22. Without the protected window the two plans lose
 0.0048 and 0.027, without the sink page 0.0025 and 0.017.
 
-\emph{Sensitivities and ladders.} Of the 162 entries of the table, 115 are
-smaller than two of their standard errors. Lowering all layers at once costs
+\emph{Sensitivities and ladders.} Of the 162 single-layer entries at all three
+widths, 115 are smaller than two of their standard errors. Lowering all layers
+at once costs
 $-0.0003$, $+0.0001$ and $+0.0075$~nats for the content latent at 8, 4 and
 2~bits and $0.0000$, $+0.0010$ and $+0.103$ for the RoPE key: per byte saved,
 the last step of the RoPE key is about a hundred times as expensive as that of
@@ -297,12 +299,12 @@ loses 0.145~nats at the size of the 2/8 plan, where the calibrated one loses
 0.0056. Between layers, differences are established only at 2~bits.
 Fig.~\ref{fig:ladders} compares three ladders at equal sizes. Built from the
 entries one by one, the ladder is worse than a ladder without sensitivities at
-every size down to 22\% of the exact cache, by up to 0.002~nats. Built from the
-pooled estimates it coincides with that ladder down to 28\% and loses 28--41\%
-less between 25\% and 16\% (0.0012 against 0.0017 at the size of the 4/4 plan).
+every size down to 22\% of the exact cache, by up to 0.002~nats. Built from our
+estimates it stays within the resolution of that ladder down to 28\% and loses
+15--42\% less between 25\% and 16\% (0.0023 against 0.0039 at 22\%).
 On the small model one layer carries 86\% of the 2-bit loss of the content
-path; the pooled ladder sets it apart and loses 0.0033~nats at the size of the
-2/4 plan, where the uniform plan loses 0.021. On LongBench-E (313 samples,
+path; the ladder lowers it last and loses 0.0033~nats at the size of the 2/4
+plan, where the uniform plan loses 0.021. On LongBench-E (313 samples,
 paired) the 4/4 plan scores $-2.2\pm1.0$ points against the exact cache, the
 ladder at the same size $-0.1\pm0.7$, and the 2/4 plan $-1.7\pm1.1$. H2 holds
 for the two paths and, between layers, at 2~bits.
@@ -385,14 +387,13 @@ precision. (5) On an H200, low precision buys memory, not speed.
 
 \subsection{Error analysis}
 \emph{Additivity.} For the ten plans the allocators chose between 1.3$\times$
-and 7.0$\times$, the pooled estimates predict the held-out loss within
+and 7.0$\times$, the estimates predict the held-out loss within
 0.0002~nats on average; the assumption fails with both paths at 2~bits in all
-layers (0.136 measured, 0.111 predicted). \emph{Pooling} within a bit width
-cannot see that a layer that is costly at 2~bits is also costly at 4: on the
-small model the ladder read entry by entry is better at the size of the 4/4
-plan (0.0006 against 0.0014~nats); taking one layer profile per path from the
-2-bit entries is at least as good on held-out text and needs a third of the
-calibration runs. \emph{Where adaptivity does not pay:} with shallow dips all
+layers (0.136 measured, 0.111 predicted). \emph{One profile for all widths.}
+Pooling every width on its own takes three times the calibration runs and
+cannot see that the layer that is costly at 2~bits is also the costly one at 4:
+on held-out text it is no better, and on the small model it loses 0.0014~nats
+at the size of the 4/4 plan where our estimates lose 0.0006. \emph{Where adaptivity does not pay:} with shallow dips all
 policies without pre-emption are within 0.5~s and 0.001~nats of the static 4/4
 cache.
 

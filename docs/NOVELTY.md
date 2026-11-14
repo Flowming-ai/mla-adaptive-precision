@@ -76,13 +76,15 @@ do, taken from the full texts (line references are kept in the project notes).
    floor of about 0.0003 nats under every measured difference; 115 of the 162
    entries of the sensitivity table are below two of their standard errors;
    and a ladder that reads the table entry by entry is worse than a ladder
-   that ignores it at four of five budgets (the selection effect). With
-   entries measured against a null read, levels measured for all layers at
-   once and estimates pooled over layers that do not differ detectably, the
-   ladder is never worse than the one without sensitivities and lowers its
-   loss by 28 to 49% on held-out text where the cache is squeezed to 25 to 16%
-   of its exact size. After the rotation the layers of this model differ
-   measurably only at 2 bits; what differs at every width is the two paths.
+   that ignores it at every size down to 22% of the exact cache (the selection
+   effect). With increases measured against a null read, the cost of a width
+   taken from one run with all layers lowered, and its distribution over the
+   layers taken from the pooled 2-bit entries alone, the ladder stays within
+   the resolution of the one without sensitivities where the layers do not
+   differ and lowers its loss by 15 to 42% on the test split (26 to 48% on
+   held-out text) where the cache is squeezed to 25 to 16% of its exact size.
+   After the rotation the layers of this model differ measurably only at
+   2 bits; what differs at every width is the two paths.
 
 4. **In-place, allocation-free conversion with charged cost.** Pages are
    rewritten where they are and their blocks shrink; a cache that is exactly at
