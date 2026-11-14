@@ -124,6 +124,18 @@ def geometry_of(config: MLAConfig, content_group: int = 64) -> CacheGeometry:
     return CacheGeometry(d_c, d_r, content_group=group, rope_group=min(64, d_r), tread=default_tread())
 
 
+def recorded_settings_agree(recorded: dict, settings: dict) -> bool:
+    """Whether the settings saved with an interrupted experiment allow it to be continued.
+
+    Every entry of ``settings`` must be recorded with the same value; the
+    record may hold more (a resumable script adds what it learns after loading
+    the model).  Comparing the two dictionaries for equality instead made the
+    serving experiment start again whenever it was extended by more seeds.
+    """
+    missing = object()
+    return all(recorded.get(key, missing) == value for key, value in settings.items())
+
+
 def file_digest(path: str | Path) -> str:
     """First 16 hex digits of the SHA-256 of a file: identifies its content in resume records."""
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]

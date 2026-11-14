@@ -114,3 +114,17 @@ def test_perplexity_comparison(tiny_model):
     assert same["dnll"] == 0.0 and same["ppl_ratio"] == 1.0
     assert same["changed"] == 0.0 and same["max_abs_dnll"] == 0.0
     assert 0.0 < row["changed"] <= 1.0 and row["max_abs_dnll"] >= row["abs_dnll"] > 0.0
+
+
+
+def test_resume_record_may_hold_more_than_the_arguments():
+    """An interrupted experiment is continued when its arguments agree, whatever else was recorded."""
+    from mlakv.utils.run import recorded_settings_agree
+
+    arguments = {"model": "m", "trace": "dips", "requests": 200, "low": None}
+    recorded = {**arguments, "latent_basis": {"content": "hadamard"}, "codes": "rise"}
+    assert recorded_settings_agree(recorded, arguments)
+    assert recorded_settings_agree(recorded, {"codes": "rise", "latent_basis": {"content": "hadamard"}})
+    assert not recorded_settings_agree(recorded, {**arguments, "requests": 100})
+    assert not recorded_settings_agree(recorded, {"sensitivity_table": None})  # not recorded at all
+    assert not recorded_settings_agree({"trace": "dips"}, arguments)
