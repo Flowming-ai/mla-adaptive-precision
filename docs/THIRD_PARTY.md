@@ -96,7 +96,7 @@ Hugging Face `generate`; we decode greedily through our cache
 (`hotpotqa`, `2wikimqa`, `multifieldqa_en`, `qasper`, `triviaqa`,
 `passage_retrieval_en`, `trec`), a fixed number of samples per length bucket.
 
-## 4. Methods from the literature that are re-implemented as baselines
+## 4. Methods from the literature that are re-implemented
 
 No code was copied for these; the implementations were written from the papers.
 
@@ -109,6 +109,7 @@ No code was copied for these; the implementations were written from the papers.
 | vLLM / PagedAttention (Kwon et al., SOSP 2023) | Paged cache with block tables; FIFO admission and pre-empt-and-recompute of the most recently admitted request | `cache/arena.py`, `serve/engine.py` | vLLM itself is not used. |
 | Online softmax (Milakov & Gimelshein, 2018), split-and-merge decoding (as in FlashAttention's decode kernels and FlashMLA) | Tile-wise softmax with running maximum; per-split partial outputs merged exactly | `kernels/decode.py` | FlashMLA's CUDA code; our kernels are written in Triton and run on any CUDA GPU. |
 | Buddy allocation (Knowlton, 1965) | Power-of-two block allocator | `cache/allocator.py` | - |
+| Random-effects pooling (DerSimonian & Laird, Controlled Clinical Trials 7(3), 1986), Cochran's test (Biometrics 10(1), 1954), Wilson-Hilferty quantile approximation (PNAS 17(12), 1931) | Moment estimate of the between-layer variance, shrinkage of the layer entries towards the mean of their path, test for any difference between layers | `policy/plan.py` (`random_effects`, `chi_square_quantile`, `SensitivityTable.pooled`) | No statistics library is used; the formulas are implemented from the papers and tested in `tests/test_policy.py`. |
 
 ## 5. Models and data
 
