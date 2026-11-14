@@ -70,6 +70,7 @@ from mlakv.utils.run import (
     geometry_of,
     load_model,
     model_tag,
+    recorded_settings_agree,
     save_atomic,
     write_rows,
 )
@@ -195,7 +196,9 @@ def main() -> None:
     state = {"settings": settings, "service": None, "rows": {}, "timeline": {}, "tokens": {}}
     if state_path.exists() and not args.fresh:
         previous = torch.load(state_path, weights_only=False)
-        if previous["settings"] == settings:
+        # The saved settings also hold what is recorded about the cache further
+        # down; here only the arguments have to agree.
+        if recorded_settings_agree(previous["settings"], settings):
             state = previous
             print(f"resuming: {len(state['tokens'])} finished runs in {state_path.name}", flush=True)
 
@@ -209,7 +212,7 @@ def main() -> None:
     # name does not change when it is measured again).
     storage = {"latent_basis": model.latent_basis_meta, "codes": "tread" if geometry.tread else "rise",
                "sensitivity_table": file_digest(args.sensitivity) if args.sensitivity else None}
-    if {k: state["settings"].get(k) for k in storage} != storage:
+    if not recorded_settings_agree(state["settings"], storage):
         if state["tokens"]:
             print("the saved runs used another latent basis, rounding rule or sensitivity table: "
                   "starting again", flush=True)
