@@ -49,7 +49,7 @@ def main() -> None:
     ap.add_argument("--recent-pages", type=int, default=2)
     ap.add_argument("--sink-pages", type=int, default=1)
     ap.add_argument("--page-size", type=int, default=64)
-    ap.add_argument("--estimator", default="pooled", choices=ESTIMATORS,
+    ap.add_argument("--estimator", default="profile", choices=ESTIMATORS,
                     help="how the allocators read the table (for the ladder and the plans checked here)")
     ap.add_argument("--additivity-plans", type=int, default=24)
     ap.add_argument("--seed", type=int, default=0)

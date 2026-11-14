@@ -1,8 +1,8 @@
 #!/bin/bash
 # Second pipeline, independent of the main one: benchmarks on this GPU, the
 # small model (trained here, then taken through the whole method), LongBench.
-GENERATION=4  # calibration against null reads, with levels and pooled estimates; earlier generations:
-              # no basis, basis for the content path only, entry-by-entry sensitivity estimates
+GENERATION=5  # allocation from levels and one pooled layer profile per path; earlier generations: no basis,
+              # basis for the content path only, entry-by-entry estimates, every width pooled on its own
 source "$(dirname "$0")/common.sh"
 
 # The stages are inside a function because bash reads a script while it runs
@@ -19,9 +19,9 @@ pipeline() {
     G=0; N=512
 
     # Stages whose result does not involve the sensitivity table are not repeated
-    # for a generation that only changed the calibration.
-    for S in kernels_g512 kernels_g64 conversion basis_chat basis_small small_codec small_shift small_e2e; do
-        [ -e "$ROOT/done/side.3/$S" ] && touch "$DONE/$S"
+    # for a generation that only changed the calibration or the estimator.
+    for S in kernels_g512 kernels_g64 conversion basis_chat basis_small train_small small_codec small_shift small_e2e; do
+        [ -e "$ROOT/done/side.4/$S" ] && touch "$DONE/$S"
     done
 
     # Read latency of the kernels and cost of demotion (synthetic cache, one layer).
@@ -50,8 +50,6 @@ pipeline() {
     # still being written.
     # Training does not involve the cache: a checkpoint trained by the first
     # generation of this pipeline is kept.
-    [ -e "$ROOT/done/side/train_small" ] && touch "$DONE/train_small"
-    [ -e "$ROOT/done/side.3/train_small" ] && touch "$DONE/train_small"
     stage train_small    $PY scripts/train_small.py --tokenizer $LITE --out $SMALL --length 4096 --batch 8 --steps 12000
     SS=results/sensitivity_mla-small_g$([ $G = 0 ] && echo 128 || echo $G).json
     after train_small && stage basis_small   $PY scripts/fit_basis.py --model $SMALL $BASIS_OPTS
@@ -60,8 +58,8 @@ pipeline() {
     after basis_small && stage small_calib   $PY experiments/calibrate.py --model $SMALL --content-group $G --windows 16 --length 2048
     after small_calib && stage small_static  $PY experiments/static_quality.py --model $SMALL --content-group $G --sensitivity $SS --windows 48
     after small_calib && stage small_check   $PY experiments/estimator_check.py --model $SMALL --content-group $G --sensitivity $SS
-    after small_calib && stage small_profile $PY experiments/static_quality.py --model $SMALL --content-group $G --sensitivity $SS \
-        --windows 48 --estimator profile --tag _profile --configs bf16 null-read ladder@C8R16 ladder@C8R8 ladder@f40 ladder@f33 \
+    after small_calib && stage small_perwidth $PY experiments/static_quality.py --model $SMALL --content-group $G --sensitivity $SS \
+        --windows 48 --estimator pooled --tag _perwidth --configs bf16 null-read ladder@C8R16 ladder@C8R8 ladder@f40 ladder@f33 \
         ladder@C4R8 ladder@C4R4 ladder@f22 ladder@f19 ladder@C2R8 ladder@f16 ladder@C2R4
     after small_calib && stage small_serving $PY experiments/serving.py --model $SMALL --content-group $G --sensitivity $SS --trace dips \
         --prompt-lengths 1024 2048 3072 --output-length 128

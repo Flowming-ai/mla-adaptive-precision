@@ -59,7 +59,7 @@ def main() -> None:
                     help="content coordinates per scale; 0 = one scale per token")
     ap.add_argument("--recent-pages", type=int, default=2)
     ap.add_argument("--sink-pages", type=int, default=1)
-    ap.add_argument("--estimator", default="pooled", choices=ESTIMATORS,
+    ap.add_argument("--estimator", default="profile", choices=ESTIMATORS,
                     help="how the layer-wise plans read the sensitivity table")
     ap.add_argument("--page-size", type=int, default=64)
     ap.add_argument("--seed", type=int, default=0)

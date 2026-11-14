@@ -113,9 +113,11 @@ experiments continue from the runs they already finished.
 ## Results
 
 Raw data: `results/`. Figures: `figures/`. Tables of the report: `paper/tables/`.
+All numbers below are for DeepSeek-V2-Lite with the released weights unless the
+small model is named; losses are next-token losses in nats per token on the
+WikiText-103 test split, as increases over the exact cache.
 
-**The storage format decides everything else** (DeepSeek-V2-Lite, released
-weights, WikiText-103 test; `results/codec_study_*.csv`,
+**1. The storage format decides everything else** (`results/codec_study_*.csv`,
 `results/attention_shift_*.csv`).
 
 ![Storage formats](figures/codec_study_deepseek-v2-lite.png)
@@ -131,7 +133,53 @@ affected layer: without the rotation the code moves attention onto the
 quantised tokens and changes the output of the layer by far more than its own
 norm. `docs/DESIGN.md`, Section 3.2, has the full comparison.
 
-**Read latency of the cache kernels** (one layer, widths of DeepSeek-V2-Lite;
+**2. Fixed formats** (`results/static_quality_*.csv`).
+
+| Cache format (content / RoPE key) | bytes per token | ratio | loss increase |
+|---|---|---|---|
+| exact (bfloat16) | 31,104 | 1.00 | - |
+| null read: the same values, sums in another order | 31,104 | 1.00 | -0.0003 +- 0.0001 |
+| nested 8 / 8 bits | 15,660 | 1.99 | -0.0001 +- 0.0001 |
+| nested 4 / 4 bits | 7,884 | 3.95 | +0.0017 +- 0.0002 |
+| nested 2 / 4 bits | 4,428 | 7.02 | +0.0114 +- 0.0004 |
+| nested 2 / 2 bits | 3,996 | 7.78 | +0.218 +- 0.002 |
+| SnapMLA format (FP8 / bfloat16) | 17,334 | 1.79 | -0.0002 +- 0.0001 |
+| QuantMLA quantiser (RTN) 4 / 4 | 8,559 | 3.63 | +0.0067 +- 0.0004 |
+| QuantMLA's QuaRot baseline 4 / 4 | 8,559 | 3.63 | +0.0027 +- 0.0002 |
+| QuantMLA quantiser (RTN) 2 / 4 | 5,103 | 6.10 | +0.0246 +- 0.0007 |
+| QuantMLA's QuaRot baseline 2 / 4 | 5,103 | 6.10 | +0.0493 +- 0.0009 |
+
+The second row is the resolution of the table. The model computes in bfloat16,
+and a read that changes no value but the order of the attention sums already
+changes the loss of 98% of the tokens (0.03 nats per token on average);
+differences of about 0.0003 nats and below mean nothing. QuantMLA's learned
+transformations are not public and not part of these rows. Ablations in the
+same files: without the rotation the 4 / 4 plan loses 0.38 nats (0.027 with
+eight scales per token); with eight scales per token and the rotation, the
+2 / 4 plan loses 0.0070 instead of 0.0114 for 8.5% more bytes; the mid-tread
+rule is worse than mid-rise once the latents are rotated (0.019 at 2 / 4);
+without the protected window the 4 / 4 plan loses 0.0048 instead of 0.0017.
+
+**3. Calibration against noise, and the demotion ladder**
+(`results/sensitivity_*.json`, `estimates_*.csv`, `estimator_check_*.csv`).
+
+![Three ladders and the pooled estimates](figures/static_quality_deepseek-v2-lite_g512.png)
+
+Of the 162 entries of the sensitivity table, 115 are smaller than two of their
+standard errors. A ladder built from the entries one by one is worse than a
+ladder that ignores the table at every cache size down to 22% of the exact
+cache (orange against grey in panel a): of many layers that do not differ, it
+picks those whose errors were negative. The pooled estimates (panel b) give a
+ladder that coincides with the one without sensitivities down to 28% and loses
+28 to 41% less between 25% and 16% (0.0012 against 0.0017 nats at the size of
+the 4 / 4 plan, 0.0056 against 0.0096 at the size of the 2 / 8 plan). What
+differs at every width is the two paths: per byte saved, the last step of the
+RoPE key costs about a hundred times as much as the last step of the content
+latent, and a ladder that lowers both paths of a layer together loses 0.145
+nats where the calibrated one loses 0.0056. The estimator was chosen on
+held-out windows of the training split, not on the test split.
+
+**4. Read latency of the cache kernels** (one layer, widths of DeepSeek-V2-Lite;
 `results/kernel_latency_*.csv`).
 
 ![Read latency on two GPUs](figures/kernel_latency_gpus.png)
@@ -143,14 +191,46 @@ about 32,000 cached tokens or more: 1.6 times faster at one million tokens
 size up to four million cached tokens (2.43 ms versus 2.79 and 3.32 ms for 8-
 and 4-bit pages): it moves 2.0 TB/s, 41% of the memory bandwidth, so the read
 is not bound by memory traffic there, and the benefit of low precision is
-memory, not speed. A full decode step of DeepSeek-V2-Lite on the H200 takes 25
-to 27 ms and is dominated by the host (`results/e2e_decode_*.csv`, profiler
-traces in `results/traces/`).
+memory, not speed. A full decode step of DeepSeek-V2-Lite on the H200 takes 26
+to 28 ms for 8 to 16 sequences and is dominated by the host
+(`results/e2e_decode_*.csv`, profiler traces in `results/traces/`).
 
-**Cost of in-place demotion** (`results/conversion_cost_*.csv`). Demoting one
+**5. Cost of in-place demotion** (`results/conversion_cost_*.csv`). Demoting one
 layer of eight 16K-token sequences (2,040 pages) takes 1.7 to 2.3 ms on the
 H200 and 1.5 to 2.8 ms on the RTX 5060 Ti; the GPU kernel accounts for 0.07 to
 0.5 ms of it, the rest is host-side bookkeeping.
+
+SERVING_SECTION
+
+**7. LongBench-E** (DeepSeek-V2-Lite-Chat, 313 samples, greedy decoding through
+the cache; `results/longbench_*.csv`, predictions in `*_preds.jsonl`). Scores
+are compared sample by sample with the exact cache, because a mean over 313
+answers has a standard error of about two points.
+
+| Cache format | ratio | mean score | difference to exact |
+|---|---|---|---|
+| exact | 1.00 | 51.9 | - |
+| nested 8 / 8 | 1.99 | 51.8 | -0.1 +- 0.3 |
+| nested 4 / 8 | 3.56 | 52.7 | +0.7 +- 0.6 |
+| nested 4 / 4 | 3.95 | 49.7 | -2.2 +- 1.0 |
+| ladder at the size of 4 / 4 | 3.96 | 51.9 | -0.1 +- 0.7 |
+| nested 2 / 4 | 7.02 | 50.3 | -1.7 +- 1.1 |
+| SnapMLA format | 1.79 | 51.3 | -0.7 +- 0.5 |
+| QuantMLA quantiser (RTN) 4 / 4 | 3.63 | 50.6 | -1.4 +- 0.9 |
+| QuantMLA quantiser (RTN) 2 / 4 | 6.10 | 49.7 | -2.2 +- 1.2 |
+
+No format is further than 2.3 standard errors from the exact cache. The one
+pattern is the RoPE key: 4 / 8 and the ladder plan, which keeps 8-bit RoPE
+keys, do not lose anything measurable, 4 / 4 loses two points.
+
+**8. The small model** (89 M parameters, trained here; every step can be
+repeated on a 16 GB GPU). One layer carries 86% of the 2-bit loss of the
+content path. At the size of the 2 / 4 plan (6.2 times smaller than exact) the
+uniform plan loses 0.021 nats, the ladder 0.0033, QuantMLA's quantiser 0.036.
+Under the dip trace the exact cache pre-empts 15 times per run (time to first
+token, 95th percentile: 2.3 s); the adaptive cache with a 2 / 4 floor does not
+pre-empt (0.40 s) and loses 0.0007 nats, the static 2 / 4 cache 0.021, an
+adaptive cache with a ladder that ignores the sensitivities 0.0034.
 
 ## Licence
 

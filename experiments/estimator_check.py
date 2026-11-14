@@ -1,7 +1,7 @@
 """Which reading of the sensitivity table gives the better plans?  A check on held-out text.
 
 The allocators do not use the measured table directly but estimates derived
-from it (:meth:`mlakv.policy.plan.SensitivityTable.pooled`).  How the estimates
+from it (:func:`mlakv.policy.plan.allocation_table`).  How the estimates
 are formed was decided with this experiment and without the test split: the
 ladders that the candidate estimators produce are cut at a series of byte
 budgets, and the loss of every resulting plan is measured on windows of the
@@ -10,18 +10,17 @@ additivity check of ``calibrate.py``).
 
 Candidates
 ----------
-``pooled``            random-effects shrinkage per group of entries, a group
-                      counts as differing only if Cochran's test says so, mean
-                      fixed by the level (the estimator of this project);
-``pooled, no test``   the same without the test: the moment estimate of the
-                      between-layer variance is used whenever it is positive;
-``shared profile``    pooled, with one layer profile per path: the estimates of
-                      the 2-bit entries say which share of a path's loss a
-                      layer carries, and the levels of the other widths are
-                      distributed in those shares;
-``one by one``        every entry on its own, plus two standard errors;
-``none``              the ladder that ignores the table (all layers of a path
-                      are lowered together).
+``profile``              the estimator of this project: the pooled 2-bit entries
+                         give every layer its share of the loss of a path, and
+                         the levels of the other widths are distributed in
+                         those shares (needs the entries of one width only);
+``per width``            every width pooled on its own (random-effects
+                         shrinkage, Cochran's test, mean fixed by the level);
+``per width, no test``   the same without the test: the moment estimate of the
+                         between-layer variance is used whenever it is positive;
+``one by one``           every entry on its own, plus two standard errors;
+``none``                 the ladder that ignores the table (all layers of a path
+                         are lowered together).
 
 Like the entries of the table, the losses are taken against the null read of
 all layers.  Output: ``results/estimator_check_<model>_g<G>.csv`` with one row
@@ -74,9 +73,9 @@ def main() -> None:
               page_size=meta["page_size"], skip_first=meta["skip_first"])
 
     estimates = {
-        "pooled": table.pooled(args.significance),
-        "pooled, no test": table.pooled(None),
-        "shared profile": table.pooled(args.significance, share_profile=True),
+        "profile": table.pooled(args.significance, share_profile=True),
+        "per width": table.pooled(args.significance),
+        "per width, no test": table.pooled(None),
         "one by one": table.conservative(2.0),
     }
     # The estimates are final: the ladders are built from them as they are.
@@ -110,7 +109,7 @@ def main() -> None:
 
     # Summary: mean loss over the budgets, and at how many budgets a candidate is
     # the best one or within one standard error of the best.
-    print(f"\n{'estimator':18s} {'mean loss':>10s} {'best or within 1 s.e.':>24s}")
+    print(f"\n{'estimator':20s} {'mean loss':>10s} {'best or within 1 s.e.':>24s}")
     for name in ladders:
         own = [r for r in rows if r["estimator"] == name]
         wins = 0
@@ -118,7 +117,7 @@ def main() -> None:
             best = min(x["measured"] for x in rows if x["budget"] == r["budget"])
             wins += r["measured"] - best <= r["stderr"]
         mean = sum(r["measured"] for r in own) / len(own)
-        print(f"{name:18s} {mean:+10.5f} {wins:14d} of {len(own)}")
+        print(f"{name:20s} {mean:+10.5f} {wins:14d} of {len(own)}")
 
 
 if __name__ == "__main__":
