@@ -200,7 +200,30 @@ layer of eight 16K-token sequences (2,040 pages) takes 1.7 to 2.3 ms on the
 H200 and 1.5 to 2.8 ms on the RTX 5060 Ti; the GPU kernel accounts for 0.07 to
 0.5 ms of it, the rest is host-side bookkeeping.
 
-SERVING_SECTION
+**6. Serving under a changing budget** (`results/serving_*.csv`; 200 requests
+per run, prompts of 2,048 to 8,192 tokens, 128 generated tokens each; the
+budget alternates between a level that holds a full batch in bfloat16 and a
+fraction of it).
+
+| Policy | budget dips to 35%: time to first token (p95) | pre-emptions per run | loss increase | dips to 20%: time to first token (p95) | pre-emptions per run | loss increase |
+|---|---|---|---|---|---|---|
+| exact cache, pre-emption | 21.0 s | 24 | - | 119.5 s | 61 | - |
+| static 4 / 4 | 7.1 s | 0 | +0.0011 | 14.8 s | 17 | +0.0012 |
+| static 2 / 4 | 5.0 s | 0 | +0.0113 | 7.3 s | 1 | +0.0110 |
+| adaptive, floor 4 / 4 | 6.4 s | 0 | +0.0005 | 13.1 s | 14 | +0.0008 |
+| adaptive, floor 2 / 4 | 4.5 s | 0 | +0.0013 | 6.7 s | 0.5 | +0.0040 |
+
+The adaptive cache has the latency of the cache that is held at its floor and
+a fraction of its loss, because pages are lowered only while and as far as the
+budget requires. What the mechanism costs is in the same files: decode steps
+are about 11% slower with quantised pages on the H200 (they are not read
+faster there, see 4.), the controller with all conversions takes 0.25% of the
+run time, and compaction 0.6 s per run of 255 s. A ladder that lowers both
+paths of a layer together loses 0.0195 nats (no separate budget for the RoPE
+key). Other traces (budget held at the low level, random walk, no pressure)
+and other depths of the dips are in `results/serving_*_{tight,walk,constant}.csv`
+and `results/serving_*_dips_low*.csv`.
+
 
 **7. LongBench-E** (DeepSeek-V2-Lite-Chat, 313 samples, greedy decoding through
 the cache; `results/longbench_*.csv`, predictions in `*_preds.jsonl`). Scores
