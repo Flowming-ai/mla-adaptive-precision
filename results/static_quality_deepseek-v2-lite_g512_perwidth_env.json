@@ -5,7 +5,7 @@
   "torch": "2.11.0+cu128",
   "cuda_runtime": "12.8",
   "triton": "3.6.0",
-  "git_commit": "44f64d102267fcc7f369ee4740aaef9644330f0b",
+  "git_commit": "fd2e88f4d4672dc0a127a33ddb2291e5ab3d66d9",
   "git_dirty": false,
   "gpu": "NVIDIA H200",
   "gpu_memory_gib": 139.8,
@@ -23,15 +23,15 @@
   },
   "codes": "rise",
   "meta": {
-    "model": "models/mla-small",
-    "sensitivity": "results/sensitivity_mla-small_g128.json",
+    "model": "models/DeepSeek-V2-Lite",
+    "sensitivity": "results/sensitivity_deepseek-v2-lite_g512.json",
     "split": "test",
     "windows": 48,
     "length": 4096,
     "content_group": 0,
     "recent_pages": 2,
     "sink_pages": 1,
-    "estimator": "profile",
+    "estimator": "pooled",
     "page_size": 64,
     "configs": [
       "bf16",
@@ -48,7 +48,7 @@
       "ladder@f16",
       "ladder@C2R4"
     ],
-    "tag": "_profile",
+    "tag": "_perwidth",
     "windows_used": 48,
     "skip_first": 192
   }

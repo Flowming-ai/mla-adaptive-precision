@@ -351,11 +351,11 @@ def fig_static_quality(model: str, group: int, column: bool = False) -> bool:
     names = [n for n in d.index if not n.endswith("C2R2")]
     # Three ladders evaluated at the same budgets: without sensitivities (it passes
     # through the uniform plans), from the table entry by entry, and from the
-    # pooled estimates.  The uniform plans are marked and named.
+    # estimates of the project.  The uniform plans are marked and named.
     draw([n for n in names if n.startswith("flat-ladder@")], "ladder, no sensitivities", GREY, "o", size=2.2)
     draw([n for n in names if n.startswith("nopool-ladder@")], "ladder, entries one by one", ORANGE, "s",
          line=(0, (3, 1.5)), hollow=True, size=2.6)
-    draw([n for n in names if n.startswith("ladder@")], "ladder, pooled (ours)", BLUE, "o", zorder=3,
+    draw([n for n in names if n.startswith("ladder@")], "ladder, calibrated (ours)", BLUE, "o", zorder=3,
          size=2.6)
     uniform = draw([n for n in names if d.family[n] == "uniform"], "uniform plans", GREY, "D", line="none",
                    size=3.4, zorder=4)
@@ -394,8 +394,8 @@ def fig_static_quality(model: str, group: int, column: bool = False) -> bool:
     ax = axes[1]
     est_file = RESULTS / f"estimates_{model}_g{group}.csv"
     if est_file.exists():
-        # Measured entries (markers with their standard errors) and the pooled
-        # estimates the allocators use (lines), for three groups of entries.
+        # Measured entries (markers with their standard errors) and the estimates
+        # the allocators use (lines), for three groups of entries.
         est = pd.read_csv(est_file)
         series = (("c", 4, GREY, "s", "content, 4 bits"), ("c", 2, BLUE, "o", "content, 2 bits"),
                   ("r", 2, BLACK, "^", "RoPE key, 2 bits"))
@@ -409,7 +409,7 @@ def fig_static_quality(model: str, group: int, column: bool = False) -> bool:
         ax.set_ylim(min(-2e-4, 1.5 * shown.measured.min()), max(shown.measured.max(), 1e-3) * 30)
         ax.axhline(0.0, color=BLACK, linewidth=0.5)
         layers = sorted(est.layer.unique())
-        title = "Entries (markers) and pooled estimates (lines)"
+        title = "Entries (markers) and estimates (lines)"
     else:
         table = pd.DataFrame(json.loads(sens_file.read_text())["rows"])
         floor = 1e-5

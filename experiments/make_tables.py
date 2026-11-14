@@ -128,7 +128,7 @@ def table_ladders(model: str, group: int) -> bool:
     d = pd.read_csv(f)
     d = d[d.dnll.notna()].set_index("config")
     full = d.loc["bf16", "bytes_per_token"]
-    kinds = [("flat-ladder", "none"), ("nopool-ladder", "one by one"), ("ladder", "pooled")]
+    kinds = [("flat-ladder", "none"), ("nopool-ladder", "one by one"), ("ladder", "ours")]
     lines = ["% written by experiments/make_tables.py from " + f.name,
              "\\begin{tabular}{@{}rrrr@{}}", "\\toprule",
              "Budget & \\multicolumn{3}{c}{$\\Delta$NLL ($10^{-3}$ nats), sensitivities used} \\\\",
