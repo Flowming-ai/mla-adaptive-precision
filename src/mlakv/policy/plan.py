@@ -54,6 +54,13 @@ measurements; reading every entry on its own (``"ucb"``) is the selection
 effect described above.  ``experiments/estimator_check.py`` compares the
 readings on held-out text.
 
+References for the statistics: DerSimonian and Laird, "Meta-analysis in
+clinical trials", Controlled Clinical Trials 7(3), 1986 (random-effects model,
+moment estimate of ``tau^2``); Cochran, "The combination of estimates from
+different experiments", Biometrics 10(1), 1954 (the test); Wilson and Hilferty,
+"The distribution of chi-square", PNAS 17(12), 1931 (quantile approximation);
+Smith and Winkler, "The optimizer's curse", Management Science 52(3), 2006.
+
 Allocators
 ----------
 :func:`optimal_static_plan`

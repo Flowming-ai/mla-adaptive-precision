@@ -469,6 +469,19 @@ third of the measurements. Between 25% and 16% of the exact cache it lowers
 the loss of the ladder that ignores the table by 26 to 48% on held-out text
 (15 to 42% on the test split).
 
+The statistics are standard; the references are: R. DerSimonian and N. Laird,
+"Meta-analysis in clinical trials", Controlled Clinical Trials 7(3):177-188,
+1986, doi:10.1016/0197-2456(86)90046-2 (random-effects model and the moment
+estimate of the between-item variance); W. G. Cochran, "The combination of
+estimates from different experiments", Biometrics 10(1):101-129, 1954,
+doi:10.2307/3001666 (the test for differences between the items); E. B. Wilson
+and M. M. Hilferty, "The distribution of chi-square", Proceedings of the
+National Academy of Sciences 17(12):684-688, 1931, doi:10.1073/pnas.17.12.684
+(the quantile approximation used for that test); J. E. Smith and R. L.
+Winkler, "The optimizer's curse: skepticism and postdecision surprise in
+decision analysis", Management Science 52(3):311-322, 2006,
+doi:10.1287/mnsc.1050.0451 (why choosing by noisy estimates disappoints).
+
 ### 6.2 Static allocation (baseline)
 
 `optimal_static_plan` solves the multiple-choice knapsack exactly by dynamic
