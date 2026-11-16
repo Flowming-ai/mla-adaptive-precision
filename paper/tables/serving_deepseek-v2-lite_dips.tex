@@ -1,0 +1,19 @@
+% written by experiments/make_tables.py from serving_deepseek-v2-lite_dips.csv
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Policy & TTFT & latency & step & pre- & $\Delta$NLL \\
+ & p95 (s) & p95 (s) & p95 (ms) & emptions & \\
+\midrule
+exact, pre-emption & 18.07 & 23.90 & 30.1 & 20.8 & -- \\
+static 8 / 8 & 9.94 & 16.60 & 33.2 & 11.2 & 0 \\
+static 4 / 4 & 5.17 & 11.81 & 33.2 & 0.2 & $+$0.0017 \\
+static 2 / 4 & 4.01 & 11.00 & 33.2 & 0.0 & $+$0.0105 \\
+static optimum (4 / 4 size) & 5.14 & 12.04 & 33.6 & 0.2 & $+$0.0013 \\
+adaptive, floor 4 / 4 & 4.68 & 11.42 & 32.8 & 0.2 & $+$0.0005 \\
+adaptive, floor 2 / 4 & 3.86 & 10.94 & 32.7 & 0.0 & $+$0.0010 \\
+\quad ladder without sensitivities & 3.73 & 10.70 & 32.5 & 0.0 & $+$0.0011 \\
+\quad no separate RoPE budget & 3.77 & 10.82 & 32.9 & 0.0 & $+$0.0138 \\
+\quad no hysteresis & 3.87 & 10.94 & 33.4 & 0.0 & $+$0.0006 \\
+\bottomrule
+\end{tabular}
+% seeds per policy: 6 to 6

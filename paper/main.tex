@@ -50,8 +50,8 @@ noise of a bfloat16 model: most sensitivities are smaller than their error and,
 read one by one, give worse plans than no table; pooled over layers they lower
 the loss by up to 42\% where the cache is below a quarter of its size. Under a
 budget that dips to 35\%, the adaptive cache removes all pre-emptions and cuts
-the 95th-percentile time to first token from 21~s to 4.5~s at 0.0013~nats, a
-ninth of the loss of a cache held at that precision. Low-precision pages are
+the 95th-percentile time to first token from 18~s to 3.9~s at 0.0010~nats, a
+tenth of the loss of a cache held at that precision. Low-precision pages are
 read up to 1.6$\times$ faster than exact pages on a bandwidth-bound consumer GPU
 and never faster on an H200.
 \end{abstract}
@@ -306,7 +306,7 @@ On the small model one layer carries 86\% of the 2-bit loss of the content
 path; the ladder lowers it last and loses 0.0033~nats at the size of the 2/4
 plan, where the uniform plan loses 0.021. On LongBench-E (313 samples,
 paired) the 4/4 plan scores $-2.2\pm1.0$ points against the exact cache, the
-ladder at the same size $-0.1\pm0.7$, and the 2/4 plan $-1.7\pm1.1$. H2 holds
+ladder at the same size $-0.4\pm0.8$, and the 2/4 plan $-1.7\pm1.1$. H2 holds
 for the two paths and, between layers, at 2~bits.
 
 \begin{figure}[t]
@@ -343,25 +343,25 @@ scale per token; median over batch shapes of the same size).}
 
 \subsection{Serving under a changing budget (H3)}
 Table~\ref{tab:serving} gives the dip trace at two depths. With dips to 35\%
-the exact cache pre-empts 24 times per run and its 95th-percentile time to
-first token (TTFT) is 21~s. A cache held at 4/4 or 2/4 bits avoids pre-emption
-and pays 0.0011 or 0.0113~nats on every token. The adaptive cache with the 2/4
-plan as its floor has the TTFT of the static 2/4 cache at a ninth of its loss:
+the exact cache pre-empts 21 times per run and its 95th-percentile time to
+first token (TTFT) is 18~s. A cache held at 4/4 or 2/4 bits avoids pre-emption
+and pays 0.0017 or 0.0105~nats on every token. The adaptive cache with the 2/4
+plan as its floor has the TTFT of the static 2/4 cache at a tenth of its loss:
 pages are lowered only while and as far as the budget requires, and its memory
-is on average 50\% full instead of 19\%. With dips to 20\% the exact cache
+is on average 49\% full instead of 18\%. With dips to 20\% the exact cache
 thrashes and the adaptive cache loses 0.0040~nats against 0.0110; with dips to
 50\% or 70\% it loses nothing measurable. A budget held at the low
-level costs it 0.0026 (static 2/4: 0.0114), a random-walk budget 0.0002. As
+level costs it 0.0031 (static 2/4: 0.0114), a random-walk budget 0.0002. As
 Sec.~\ref{sec:fixed} predicts for this
-model, the order of the layers matters little (0.0016 with a ladder without
-sensitivities; on the small model 0.0034 against 0.0007), the separate budget
-for the RoPE key a great deal (0.0195 without it). The mechanism has costs.
-Decode steps are 11\% slower with quantized pages (95th percentile 32.0 against
-28.9~ms); the controller with all conversions takes 0.25\% of the run time and
-compaction 0.6~s per run of 255~s.
+model, the order of the layers matters little (0.0011 with a ladder without
+sensitivities; on the small model 0.0034 against 0.0006), the separate budget
+for the RoPE key a great deal (0.0138 without it). The mechanism has costs.
+Decode steps of the adaptive cache are 9\% slower (95th percentile 32.7 against
+30.1~ms); the controller with all conversions takes 0.23\% of the run time and
+compaction 0.55~s per run of 259~s.
 Without memory pressure, admitting requests by their size at the floor halves
-TTFT (1.5 against 3.4~s) but lengthens the 95th-percentile request latency from
-8.5 to 9.5~s. Without water-mark gap and hysteresis the loss is lower (0.0008)
+TTFT (1.7 against 3.4~s) but lengthens the 95th-percentile request latency from
+8.5 to 9.7~s. Without water-mark gap and hysteresis the loss is lower (0.0006)
 at the same latency: on these traces the margins were not needed. H3 holds.
 
 \begin{table}[t]
@@ -382,7 +382,7 @@ once both paths are rotated, and unusable otherwise. (2) After the rotation the
 content latent is cheap and uniform across layers down to 4~bits; the RoPE key
 is what must be protected. (3) Sensitivity tables of a bfloat16 model are mostly
 noise: read entry by entry they are worse than no table. (4) Lowering precision
-on demand removes pre-emption at a ninth of the loss of a cache held at the low
+on demand removes pre-emption at a tenth of the loss of a cache held at the low
 precision. (5) On an H200, low precision buys memory, not speed.
 
 \subsection{Error analysis}
