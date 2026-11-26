@@ -57,6 +57,13 @@ class RMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         in_dtype = x.dtype
+        if x.is_cuda and not x.requires_grad and not self.weight.requires_grad and in_dtype in (
+            torch.bfloat16,
+            torch.float16,
+        ):
+            from mlakv.kernels.ops import fused_rms_norm
+
+            return fused_rms_norm(x, self.weight, self.eps)
         # Never *down*-cast: the unit tests run the model in float64.
         work = x.to(torch.float32) if in_dtype in (torch.bfloat16, torch.float16) else x
         variance = work.pow(2).mean(-1, keepdim=True)

@@ -56,7 +56,7 @@ changed, `docs/FILES.md` describes every file.
 git clone https://github.com/Flowming-ai/mla-adaptive-precision.git
 cd mla-adaptive-precision
 uv sync
-make test          # 152 tests (GPU tests are skipped without CUDA)
+make test          # 155 tests (GPU tests are skipped without CUDA)
 ```
 
 Python 3.12, PyTorch 2.11 (CUDA 12.8 build), Triton 3.6; all versions are locked
@@ -188,21 +188,33 @@ the test split (`docs/DESIGN.md`, Section 6.1).
 
 ![Read latency on two GPUs](figures/kernel_latency_gpus.png)
 
-On the RTX 5060 Ti the exact kernel moves 360 GB/s, 80% of the memory bandwidth
-of the card, and pages with fewer bytes are read faster once the batch holds
-about 32,000 cached tokens or more: 1.6 times faster at one million tokens
-(2.07 ms versus 3.35 ms). On the H200 the exact kernel is the fastest at every
-size up to four million cached tokens (2.43 ms versus 2.79 and 3.32 ms for 8-
-and 4-bit pages): it moves 2.0 TB/s, 41% of the memory bandwidth, so the read
-is not bound by memory traffic there, and the benefit of low precision is
-memory, not speed. A full decode step of DeepSeek-V2-Lite on the H200 takes 26
-to 28 ms for 8 to 16 sequences and is dominated by the host
-(`results/e2e_decode_*.csv`, profiler traces in `results/traces/`).
+On the RTX 5060 Ti the exact kernel moves up to 398 GB/s (89% of the card's
+448 GB/s GDDR7 bandwidth), and pages with fewer bytes are read faster once the
+batch holds 32,000 cached tokens or more: up to 2.6 times faster at one million
+tokens (1.27 ms for 2/4-bit and 1.36 ms for 4/8-bit versus 3.32 ms exact). On
+the H200 the exact kernel moves 3.67 TB/s end-to-end (4.11 TB/s kernel-alone,
+86% of the 4.8 TB/s HBM3e peak, 2.1 times faster than cuBLAS `torch-dense`)
+after eliminating 118 register spills via `HAS_TAIL=False` and `BLOCK=64` with
+4 warps; replacing `int32` casts with IEEE-754 FP16 magic-bias bitcasts cuts
+PTX `cvt` instructions 4 to 6 times and speeds up low-bit reads up to 2.0 times
+(1.72 ms vs 3.39 ms at four million tokens), yet low-bit reads remain 1.3 to
+1.5 times slower than exact (1.72–1.94 ms vs 1.32 ms) because the H200's 3.8
+times lower SIMT-to-bandwidth ratio makes in-register integer unpacking
+SIMT-bound (cutting bytes 3.5 times from 8/8 to 2/4 lowers latency by only
+11%). On the H200, low precision therefore buys memory, not speed. Fusing
+`RMSNorm`, `apply_rope` and absorbed `bmm` cuts decode launches from 2,347 to
+1,529 per step and lowers a full DeepSeek-V2-Lite decode step to 23.0–25.3 ms
+for 8–16 sequences (`results/e2e_decode_*.csv`, profiler traces in
+`results/traces/`), where MoE weight traffic (8.98 ms) and remaining eager
+launches still dominate.
 
 **5. Cost of in-place demotion** (`results/conversion_cost_*.csv`). Demoting one
-layer of eight 16K-token sequences (2,040 pages) takes 1.7 to 2.3 ms on the
-H200 and 1.5 to 2.8 ms on the RTX 5060 Ti; the GPU kernel accounts for 0.07 to
-0.5 ms of it, the rest is host-side bookkeeping.
+layer of eight 16K-token sequences (2,040 pages) takes 0.98 to 1.70 ms on the
+H200 (kernel: 0.04 to 0.16 ms) and 0.77 to 1.75 ms on the RTX 5060 Ti (kernel:
+0.04 to 0.50 ms), 1.4 to 2.6 times faster than the unoptimised implementation
+after batching buddy shrinks, merging H2D transfers and moving conversion
+kernels to single-pass coalesced `tl.split` loads; host bookkeeping still
+accounts for most of the wall time.
 
 **6. Serving under a changing budget** (`results/serving_*.csv`; 200 requests
 per run, prompts of 2,048 to 8,192 tokens, 128 generated tokens each; the
@@ -211,10 +223,10 @@ fraction of it; means over 6 seeds for the dips to 35% and 2 for the dips to 20%
 
 | Policy | budget dips to 35%: time to first token (p95) | pre-emptions per run | loss increase | dips to 20%: time to first token (p95) | pre-emptions per run | loss increase |
 |---|---|---|---|---|---|---|
-| exact cache, pre-emption | 18.1 s | 21 | - | 119.5 s | 61 | - |
-| static 4 / 4 | 5.2 s | 0 | +0.0017 | 14.8 s | 17 | +0.0012 |
-| static 2 / 4 | 4.0 s | 0 | +0.0105 | 7.3 s | 1 | +0.0110 |
-| adaptive, floor 4 / 4 | 4.7 s | 0 | +0.0005 | 12.3 s | 12 | +0.0010 |
+| exact cache, pre-emption | 18.1 s | 20.8 | - | 119.5 s | 61 | - |
+| static 4 / 4 | 5.2 s | 0.2 | +0.0017 | 14.8 s | 17 | +0.0012 |
+| static 2 / 4 | 4.0 s | 0 | +0.0105 | 7.3 s | 1.0 | +0.0110 |
+| adaptive, floor 4 / 4 | 4.7 s | 0.2 | +0.0005 | 12.3 s | 12 | +0.0010 |
 | adaptive, floor 2 / 4 | 3.9 s | 0 | +0.0010 | 6.5 s | 0.5 | +0.0040 |
 
 The adaptive cache has the latency of the cache that is held at its floor and
@@ -238,7 +250,7 @@ answers has a standard error of about two points.
 |---|---|---|---|
 | exact | 1.00 | 51.9 | - |
 | nested 8 / 8 | 1.99 | 51.8 | -0.1 +- 0.3 |
-| nested 4 / 8 | 3.56 | 52.7 | +0.7 +- 0.6 |
+| nested 4 / 8 | 3.56 | 52.6 | +0.7 +- 0.6 |
 | nested 4 / 4 | 3.95 | 49.7 | -2.2 +- 1.0 |
 | ladder at the size of 4 / 4 | 3.95 | 51.6 | -0.4 +- 0.8 |
 | nested 2 / 4 | 7.02 | 50.3 | -1.7 +- 1.1 |

@@ -182,7 +182,7 @@ class PrecisionController:
         return self.cache.bytes_used() + need_bytes <= budget
 
     def relax(self) -> None:
-        """Per-step hysteresis update; may move the write plan one rung up."""
+        """Per-step hysteresis update; resets to level 0 (or steps up by ``relax_step``)."""
         if not self.cfg.adaptive or self.level == 0:
             return
         if self.cache.bytes_used() <= self.cfg.raise_below * self.cache.budget_bytes:

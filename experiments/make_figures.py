@@ -128,11 +128,14 @@ def fig_kernel_latency(gpu: str = "rtx5060ti") -> bool:
             ax.plot(pts.total, pts.median_ms, color=colour, marker=marker, label=label)
         ax.axhline(1.0, color=BLACK, linewidth=0.6, linestyle=(0, (3, 2)))
         ax.set_xscale("log", base=2)
-        totals = [2**k for k in range(10, 21, 2)]
+        max_pow = 22 if d.total.max() >= 2**21 else 20
+        step = 3 if max_pow == 22 else 2
+        totals = [2**k for k in range(10, max_pow + 1, step)]
         ax.set_xticks(totals)
-        ax.set_xticklabels([f"{t // 1024}K" if t < 2**20 else "1M" for t in totals])
+        ax.set_xticklabels([f"{t // 1024}K" if t < 2**20 else f"{t // 2**20}M" for t in totals])
         ax.minorticks_off()
-        ax.set_ylim(0.5, 2.0)
+        hi = max(1.9, float(d.groupby(["batch", "context"]).median_ms.max().div(base).max()) * 1.08)
+        ax.set_ylim(0.32, min(hi, 3.0))
         ax.set_xlabel("cached tokens in the batch")
         ax.set_ylabel("latency / exact cache")
         ax.grid(True, which="major")
@@ -170,7 +173,7 @@ def fig_kernel_gpus() -> bool:
         ax.set_xticks(totals)
         ax.set_xticklabels([f"{t // 1024}K" if t < 2**20 else f"{t // 2**20}M" for t in totals])
         ax.minorticks_off()
-        ax.set_ylim(0.5, 2.0)
+        ax.set_ylim(0.32, 1.9)
         ax.set_xlabel("cached tokens in the batch")
         ax.grid(True, which="major")
         panel(ax, letter, GPU_NAMES[gpu])
@@ -514,7 +517,12 @@ def fig_serving(model: str, trace: str) -> bool:
         row = stats.loc[policy]
         ax.bar(i, row.ttft, yerr=row.ttft_sd, width=0.65, color=colour if filled else "white",
                edgecolor=colour, linewidth=0.8, error_kw={"elinewidth": 0.6, "capsize": 1.5})
-        ax.text(i, row.ttft + row.ttft_sd, f"{row.preempt:.0f}", ha="center", va="bottom", fontsize=5.5, color=GREY)
+        pre_txt = (
+            "0"
+            if row.preempt == 0
+            else (f"{row.preempt:.1f}" if row.preempt < 10 or row.preempt % 1 else f"{row.preempt:.0f}")
+        )
+        ax.text(i, row.ttft + row.ttft_sd, pre_txt, ha="center", va="bottom", fontsize=5.5, color=GREY)
     ax.set_xticks(range(len(shown)))
     ax.set_xticklabels([POLICY_STYLE[p][0].split(" (")[0].replace("static optimum at C4R4 bytes", "static opt.")
                         .replace("adaptive, floor ", "adapt. ").replace("static ", "") for p in shown],

@@ -65,8 +65,8 @@ def main() -> None:
     calib = [w.unsqueeze(0) for w in windows[: args.windows]]
     held_out = [w.unsqueeze(0) for w in windows[args.windows :]]  # for the additivity check
     skip = (args.recent_pages + 1) * args.page_size  # positions that never read a quantised page
-    kw = dict(recent_pages=args.recent_pages, sink_pages=args.sink_pages,
-              page_size=args.page_size, skip_first=skip)
+    kw = {"recent_pages": args.recent_pages, "sink_pages": args.sink_pages,
+          "page_size": args.page_size, "skip_first": skip}
 
     tag = f"{model_tag(args.model)}_g{geometry.content_group}{args.tag}"
     table_path = RESULTS / f"sensitivity_{tag}.json"
@@ -125,7 +125,9 @@ def main() -> None:
     for k in range(len(ladder) // 6, len(ladder) + 1, max(1, len(ladder) // 6)):
         plans.append(plan_after(ladder, cfg.num_hidden_layers, k))
         kinds.append(f"ladder-rung-{k}")
-    rows = check_additivity(model, held_out, table, geometry, plans, **kw)
+    rows = check_additivity(
+        model, held_out, table, geometry, plans, estimator=args.estimator, **kw
+    )
     for row, kind in zip(rows, kinds):
         row["kind"] = kind
     write_rows(RESULTS / f"additivity_{tag}.csv", rows, vars(args))

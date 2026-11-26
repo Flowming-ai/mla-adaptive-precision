@@ -167,7 +167,8 @@ def main() -> None:
     ap.add_argument("--content-group", type=int, default=0)
     ap.add_argument("--recent-pages", type=int, default=2)
     ap.add_argument("--page-size", type=int, default=64)
-    ap.add_argument("--split-pages", type=int, default=8)
+    ap.add_argument("--split-pages", type=int, default=0,
+                    help="pages per split-KV program (0 = SM-aware auto)")
     ap.add_argument("--steps", type=int, default=60)
     ap.add_argument("--warmup", type=int, default=8)
     ap.add_argument("--max-cache-gib", type=float, default=None)

@@ -80,6 +80,7 @@ Allocators
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import statistics
@@ -548,7 +549,7 @@ def _hull_steps(points: list[tuple[int, float, int]]) -> list[tuple[int, int, fl
                 break
         hull.append(pt)
     return [
-        (a[2], b[2], b[1] - a[1], a[0] - b[0]) for a, b in zip(hull, hull[1:])
+        (a[2], b[2], b[1] - a[1], a[0] - b[0]) for a, b in itertools.pairwise(hull)
     ]
 
 

@@ -5,13 +5,41 @@
   "torch": "2.11.0+cu128",
   "cuda_runtime": "12.8",
   "triton": "3.6.0",
-  "git_commit": "cab03f91a13120495dccbf6dc480d5490fd9954b",
-  "git_dirty": false,
+  "git_commit": "fd2e88f4d4672dc0a127a33ddb2291e5ab3d66d9",
+  "git_dirty": true,
   "gpu": "NVIDIA H200",
   "gpu_memory_gib": 139.8,
   "gpu_compute_capability": "9.0",
   "gpu_sm_count": 132,
   "nvidia_driver": [
     "580.95.05"
-  ]
+  ],
+  "codes": "rise",
+  "meta": {
+    "contexts": [
+      1024,
+      2048,
+      4096,
+      8192,
+      16384,
+      32768,
+      65536,
+      131072
+    ],
+    "batches": [
+      1,
+      8,
+      32
+    ],
+    "pairs": null,
+    "reps": 50,
+    "split_pages": 0,
+    "block": null,
+    "num_warps": null,
+    "recent_pages": 2,
+    "content_group": 512,
+    "max_cache_gib": null,
+    "out": null,
+    "tag": "_g512"
+  }
 }

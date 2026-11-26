@@ -46,16 +46,17 @@ written for this project. Files copied from elsewhere are only in
 | File | Purpose |
 |---|---|
 | `cache/reference.py` | `ReferenceCache`: dense, slow, exact definition of cache semantics; oracle for the GPU cache and backend of the quality-only experiments. |
-| `cache/allocator.py` | `BuddyAllocator`: power-of-two blocks, byte accounting, budget, in-place `shrink`, compaction of half-free blocks (bookkeeping). |
-| `cache/arena.py` | `ArenaCache`: the paged mixed-precision GPU cache (page tables, work lists, append, read, in-place demotion of one layer or of several layers in one kernel launch, compaction, accounting). |
+| `cache/allocator.py` | `BuddyAllocator`: power-of-two blocks, byte accounting, budget, in-place `shrink` / bulk `shrink_many`, compaction of half-free blocks (bookkeeping). |
+| `cache/arena.py` | `ArenaCache`: the paged mixed-precision GPU cache (page tables, SM-aware split work lists, append, read, in-place demotion of one layer or of several layers in one kernel launch, compaction, accounting). |
 
 ### GPU kernels (`kernels/`, Triton)
 
 | File | Purpose |
 |---|---|
-| `kernels/decode.py` | Decode-attention kernel specialised per (content bits, RoPE bits), merge kernel, append kernel. |
-| `kernels/convert.py` | In-place encode (bfloat16 -> codes + scales) and truncate (codes -> fewer bits) kernels. |
-| `kernels/warmup.py` | Compiles every kernel variant once (all 16 precision pairs and the conversions) so that no timed run contains a compilation. |
+| `kernels/decode.py` | Decode-attention kernel specialised per (content bits, RoPE bits, `HAS_TAIL`) with IEEE-754 FP16 magic-bias de-quantisation, 2-D merge kernel, append kernel. |
+| `kernels/convert.py` | Single-pass coalesced in-place encode (bfloat16 -> codes + scales) and truncate (codes -> fewer bits) kernels using register `tl.split` and `tl.debug_barrier()`. |
+| `kernels/ops.py` | Fused Triton `RMSNorm` (preserving DeepSeek-V2 cast-before-gain semantics) and `apply_rope` kernels to reduce eager decode launch overhead. |
+| `kernels/warmup.py` | Compiles every kernel variant once (all 16 precision pairs, `HAS_TAIL` variants, and the conversions) so that no timed run contains a compilation. |
 | `kernels/__init__.py` | Pins the Triton floating-point contraction setting the kernels were validated with. |
 
 ### Deciding precision (`calib/`, `policy/`)

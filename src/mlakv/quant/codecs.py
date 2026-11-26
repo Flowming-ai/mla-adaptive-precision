@@ -439,7 +439,7 @@ def pack_codes(codes: torch.Tensor, bits: int) -> torch.Tensor:
     Little-endian within a byte: for 4 bits, byte ``j`` holds coordinate ``2j``
     in its low nibble and ``2j + 1`` in its high nibble; for 2 bits, byte ``j``
     holds coordinates ``4j .. 4j + 3`` in bit pairs 0-1, 2-3, 4-5, 6-7.  The
-    kernels rebuild the natural coordinate order with ``tl.interleave``.
+    decode kernels read each bit field as a strided stream without re-ordering.
     """
     if bits == 8:
         return codes

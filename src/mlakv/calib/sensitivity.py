@@ -47,7 +47,7 @@ import torch
 import torch.nn.functional as F
 
 from mlakv.model.transformer import MLATransformer
-from mlakv.policy.plan import BITS, PATHS, CacheGeometry, Plan, SensitivityTable
+from mlakv.policy.plan import BITS, PATHS, CacheGeometry, Plan, SensitivityTable, allocation_table
 from mlakv.quant.readspec import StaticReadSpec, null_read_spec
 
 
@@ -128,7 +128,7 @@ def measure_sensitivity(
             pass that number to measure the loss of affected positions only.
     """
     L = model.config.num_hidden_layers
-    protection = dict(recent_pages=recent_pages, sink_pages=sink_pages, page_size=page_size)
+    protection = {"recent_pages": recent_pages, "sink_pages": sink_pages, "page_size": page_size}
     diffs: dict[tuple[int, str, int], list[torch.Tensor]] = {}
     levels: dict[tuple[str, int], list[torch.Tensor]] = {}
     nulls: dict[int | str, list[torch.Tensor]] = {}  # null read against the plain exact run
@@ -272,19 +272,21 @@ def check_additivity(
     table: SensitivityTable,
     geometry: CacheGeometry,
     plans: Sequence[Plan],
+    *,
+    estimator: str = "profile",
     **kwargs,
 ) -> list[dict]:
     """Compare the additive prediction with the measured loss increase of mixed plans.
 
-    Returns one row per plan with ``predicted`` (sum of the pooled estimates the
-    allocators use), ``predicted_raw`` (sum of the single-item measurements),
-    ``measured`` and ``stderr``.  Like the entries of the table, the measured
-    increase is taken against the null read of all layers.  The allocators are
-    only as good as this agreement, so the rows are part of the published
-    results.
+    Returns one row per plan with ``predicted`` (sum of the estimates the
+    allocators use under ``estimator``), ``predicted_raw`` (sum of the
+    single-item measurements), ``measured`` and ``stderr``.  Like the entries of
+    the table, the measured increase is taken against the null read of all
+    layers.  The allocators are only as good as this agreement, so the rows are
+    part of the published results.
     """
     reference = reference_losses(model, batches, **kwargs)
-    pooled = table.pooled()
+    pooled = allocation_table(table, estimator)
     rows = []
     for plan in plans:
         measured, stderr, _ = plan_loss(model, batches, plan, geometry, reference=reference, **kwargs)

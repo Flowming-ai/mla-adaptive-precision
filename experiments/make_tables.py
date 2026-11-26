@@ -213,7 +213,8 @@ def table_serving_depths(model: str, low_tag: str = "_low0.2") -> bool:
         cells = []
         for t in stats:
             r = t.loc[policy]
-            cells += [f"{r.ttft:.1f}", f"{r.pre:.0f}", "--" if policy == "bf16" else _loss(r.loss)]
+            pre = "0" if r.pre == 0 else (f"{r.pre:.1f}" if r.pre < 10 or r.pre % 1 else f"{r.pre:.0f}")
+            cells += [f"{r.ttft:.1f}", pre, "--" if policy == "bf16" else _loss(r.loss)]
         lines.append(f"{label} & " + " & ".join(cells) + " \\\\")
     lines += ["\\bottomrule", "\\end{tabular}"]
     write(f"serving_{model}_depths.tex", lines)

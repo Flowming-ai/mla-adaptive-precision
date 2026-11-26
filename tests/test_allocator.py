@@ -183,6 +183,25 @@ def test_compaction_after_random_workloads():
         assert a.compact() == []  # nothing left to do
 
 
+def test_shrink_many_uniform_and_mixed():
+    a = BuddyAllocator(16 * 64 * KIB)
+    pages = a.alloc_many(64 * KIB, 8)
+    freed = a.shrink_many(pages, 16 * KIB)
+    assert freed == 8 * 48 * KIB
+    assert a.used_bytes == 8 * 16 * KIB
+    assert all(a.block_bytes(b) == 16 * KIB for b in pages)
+    a.check_invariants()
+    # Mixed initial orders (shrink half to 8 KiB, then shrink all to 4 KiB)
+    assert a.shrink_many(pages[:4], 8 * KIB) == 4 * 8 * KIB
+    freed2 = a.shrink_many(pages, 4 * KIB)
+    assert freed2 == 4 * 4 * KIB + 4 * 12 * KIB
+    assert a.used_bytes == 8 * 4 * KIB
+    assert a.shrink_many(pages, 4 * KIB) == 0
+    with pytest.raises(ValueError):
+        a.shrink_many(pages, 8 * KIB)
+    a.check_invariants()
+
+
 def test_can_supply_predicts_bulk_allocation():
     rng = random.Random(2)
     for _ in range(100):

@@ -29,7 +29,8 @@ def main() -> None:
     ap.add_argument("--pairs", type=str, nargs="+", default=None,
                     help="precision pairs as C,R (e.g. 4,8); default: the standard seven")
     ap.add_argument("--reps", type=int, default=50)
-    ap.add_argument("--split-pages", type=int, default=8)
+    ap.add_argument("--split-pages", type=int, default=0,
+                    help="pages per split-KV program (0 = SM-aware auto)")
     ap.add_argument("--block", type=int, default=None)
     ap.add_argument("--num-warps", type=int, default=None)
     ap.add_argument("--recent-pages", type=int, default=2)

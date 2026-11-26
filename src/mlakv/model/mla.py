@@ -123,10 +123,15 @@ class MLAAttention(nn.Module):
         # Plain attributes, not buffers: they are derived from the weights and
         # from the basis file and must not end up in a checkpoint.
         self._basis_t: torch.Tensor | None = None  # T, [d_c, d_c]
+        self._basis_t_t: torch.Tensor | None = None  # T^T contiguous, [d_c, d_c]
         self._w_uk_basis: torch.Tensor | None = None  # W_UK T^-1, [H, d_n, d_c]
+        self._w_uk_basis_tau: torch.Tensor | None = None  # tau * W_UK T^-1, [H, d_n, d_c]
         self._w_uv_basis: torch.Tensor | None = None  # W_UV T^-1, [H, d_v, d_c]
+        self._w_uv_basis_t: torch.Tensor | None = None  # (W_UV T^-1)^T, [H, d_c, d_v]
         self._rope_t: torch.Tensor | None = None  # T_r, [d_r, d_r]
+        self._rope_t_t: torch.Tensor | None = None  # T_r^T contiguous, [d_r, d_r]
         self._rope_t_inv: torch.Tensor | None = None  # T_r^-1, [d_r, d_r]
+        self._rope_t_inv_tau: torch.Tensor | None = None  # tau * T_r^-1, [d_r, d_r]
 
     # ------------------------------------------------------------------
     # Views of the up-projection used by the absorbed form
@@ -153,7 +158,10 @@ class MLAAttention(nn.Module):
         bfloat16 without rounding every entry, which would change the model.
         Call again after the weights have changed or moved to another device.
         """
-        self._basis_t = self._w_uk_basis = self._w_uv_basis = self._rope_t = self._rope_t_inv = None
+        self._basis_t = self._basis_t_t = None
+        self._w_uk_basis = self._w_uk_basis_tau = None
+        self._w_uv_basis = self._w_uv_basis_t = None
+        self._rope_t = self._rope_t_t = self._rope_t_inv = self._rope_t_inv_tau = None
         if basis is None:
             return
         weight = self.kv_b_proj.weight
@@ -161,11 +169,16 @@ class MLAAttention(nn.Module):
         if basis.content is not None:
             t_inv = basis.content_inv.to(weight.device, work)
             self._basis_t = basis.content.to(weight.device, work)
-            self._w_uk_basis = self.w_uk.to(work) @ t_inv
-            self._w_uv_basis = self.w_uv.to(work) @ t_inv
+            self._basis_t_t = self._basis_t.T.contiguous()
+            self._w_uk_basis = (self.w_uk.to(work) @ t_inv).contiguous()
+            self._w_uk_basis_tau = (self._w_uk_basis * self.tau).contiguous()
+            self._w_uv_basis = (self.w_uv.to(work) @ t_inv).contiguous()
+            self._w_uv_basis_t = self._w_uv_basis.transpose(1, 2).contiguous()
         if basis.rope is not None:
             self._rope_t = basis.rope.to(weight.device, work)
-            self._rope_t_inv = basis.rope_inv.to(weight.device, work)
+            self._rope_t_t = self._rope_t.T.contiguous()
+            self._rope_t_inv = basis.rope_inv.to(weight.device, work).contiguous()
+            self._rope_t_inv_tau = (self._rope_t_inv * self.tau).contiguous()
 
     # ------------------------------------------------------------------
     # Shared front end: hidden states -> queries and cache entries
@@ -204,23 +217,33 @@ class MLAAttention(nn.Module):
         the shape ``x.shape[:-1]``.
         """
         q_nope, q_rope, c, k_rope = self._raw(x, positions, rope, max_pos)
-        # Absorb W_UK into the query: q_c[h] = W_UK[h]^T q_nope[h].
+        lead = q_nope.shape[:-2]
+        n_tok = q_nope.numel() // (self.num_heads * self.d_n)
+        # Absorb W_UK into the query via direct bmm: q_c[h] = W_UK[h]^T q_nope[h].
         if self._w_uk_basis is None:
-            q_c = torch.einsum("...hn,hnc->...hc", q_nope, self.w_uk)
+            q_h = q_nope.reshape(n_tok, self.num_heads, self.d_n).transpose(0, 1)
+            q_c = torch.bmm(q_h, self.w_uk).transpose(0, 1).reshape(*lead, self.num_heads, self.d_c)
+            q_c = (q_c * self.tau).to(x.dtype)
         else:
-            # Cache entry T c, query (W_UK T^-1)^T q: the same score in another basis.
+            # Cache entry T c, query (tau * W_UK T^-1)^T q: same score in another basis.
             work = self._w_uk_basis.dtype
-            q_c = torch.einsum("...hn,hnc->...hc", q_nope.to(work), self._w_uk_basis)
-            c = (c.to(work) @ self._basis_t.T).to(x.dtype)
+            q_h = q_nope.to(work).reshape(n_tok, self.num_heads, self.d_n).transpose(0, 1)
+            q_c = (
+                torch.bmm(q_h, self._w_uk_basis_tau)
+                .transpose(0, 1)
+                .reshape(*lead, self.num_heads, self.d_c)
+                .to(x.dtype)
+            )
+            c = (c.to(work) @ self._basis_t_t).to(x.dtype)
         if self._rope_t is not None:
             # Both are already rotated by the position encoding: the key becomes
-            # T_r k and the query q T_r^-1, which leaves q k^T as it was.
+            # T_r k and the query q (tau * T_r^-1), which leaves tau * q k^T unchanged.
             work = self._rope_t.dtype
-            k_rope = (k_rope.to(work) @ self._rope_t.T).to(x.dtype)
-            q_rope = q_rope.to(work) @ self._rope_t_inv
-        return MLAProjections(
-            q_c=(q_c * self.tau).to(x.dtype), q_r=(q_rope * self.tau).to(x.dtype), c=c, k_r=k_rope
-        )
+            k_rope = (k_rope.to(work) @ self._rope_t_t).to(x.dtype)
+            q_rope = (q_rope.to(work) @ self._rope_t_inv_tau).to(x.dtype)
+        else:
+            q_rope = (q_rope * self.tau).to(x.dtype)
+        return MLAProjections(q_c=q_c, q_r=q_rope, c=c, k_r=k_rope)
 
     def output(self, o_latent: torch.Tensor) -> torch.Tensor:
         """Map latent-space attention outputs ``[..., H, d_c]`` to the residual stream.
@@ -228,14 +251,24 @@ class MLAAttention(nn.Module):
         Applies the absorbed value up-projection ``W_UV`` per head and then the
         output projection.
         """
+        lead = o_latent.shape[:-2]
+        n_tok = o_latent.numel() // (self.num_heads * self.d_c)
         if self._w_uv_basis is None:
-            o_latent = o_latent.to(self.kv_b_proj.weight.dtype)
-            v = torch.einsum("...hc,hvc->...hv", o_latent, self.w_uv)
+            o_h = (
+                o_latent.to(self.kv_b_proj.weight.dtype)
+                .reshape(n_tok, self.num_heads, self.d_c)
+                .transpose(0, 1)
+            )
+            v = torch.bmm(o_h, self.w_uv.transpose(1, 2)).transpose(0, 1)
         else:
             # The outputs are sums of cache entries T c: apply W_UV T^-1.
-            v = torch.einsum("...hc,hvc->...hv", o_latent.to(self._w_uv_basis.dtype), self._w_uv_basis)
-            v = v.to(self.o_proj.weight.dtype)
-        return self.o_proj(v.reshape(*v.shape[:-2], self.num_heads * self.d_v))
+            o_h = (
+                o_latent.to(self._w_uv_basis.dtype)
+                .reshape(n_tok, self.num_heads, self.d_c)
+                .transpose(0, 1)
+            )
+            v = torch.bmm(o_h, self._w_uv_basis_t).transpose(0, 1).to(self.o_proj.weight.dtype)
+        return self.o_proj(v.reshape(*lead, self.num_heads * self.d_v))
 
     # ------------------------------------------------------------------
     # Oracle: decompressed attention, operation order of the reference code
