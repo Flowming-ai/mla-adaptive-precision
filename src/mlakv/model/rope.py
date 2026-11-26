@@ -172,6 +172,19 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
     de-interleaved layout (see the module docstring).
     """
     d = x.shape[-1]
+    if (
+        x.is_cuda
+        and not x.requires_grad
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and (d & (d - 1)) == 0
+        and d >= 16
+        and cos.shape[:-2] == x.shape[:-2]
+        and (cos.ndim == x.ndim)
+        and (cos.shape[-2] == 1 or cos.shape[-2] == x.shape[-2])
+    ):
+        from mlakv.kernels.ops import fused_apply_rope
+
+        return fused_apply_rope(x, cos, sin)
     # (x0, y0, x1, y1, ...) -> (x0, x1, ..., y0, y1, ...)
     x = x.reshape(*x.shape[:-1], d // 2, 2).transpose(-1, -2).reshape(*x.shape[:-1], d)
     return x * cos + _rotate_half(x) * sin

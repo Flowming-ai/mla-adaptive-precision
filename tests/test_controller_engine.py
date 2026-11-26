@@ -107,12 +107,17 @@ def test_resumed_forward_equals_full_forward(tiny_model, calibrated):
 
 
 def test_additivity_report(tiny_model, calibrated):
+    from mlakv.policy.plan import allocation_table
+
     table, batches = calibrated
     cfg = tiny_model.config
     plans = random_plans(cfg.num_hidden_layers, 4, seed=1)
     rows = check_additivity(tiny_model, batches, table, _geometry(cfg), plans,
-                            recent_pages=1, page_size=PAGE, skip_first=2 * PAGE)
+                            estimator="profile", recent_pages=1, page_size=PAGE, skip_first=2 * PAGE)
     assert len(rows) == 4 and all(math.isfinite(r["measured"]) for r in rows)
+    expected_est = allocation_table(table, "profile")
+    for plan, row in zip(plans, rows):
+        assert row["predicted"] == pytest.approx(expected_est.predicted_loss(plan))
     # a single-item plan must reproduce its own table entry exactly
     single = Plan.uniform(cfg.num_hidden_layers).with_bits(1, "r", 4)
     measured, _, base = plan_loss(tiny_model, batches, single, _geometry(cfg),
@@ -285,7 +290,7 @@ def test_bf16_cache_preempts_where_the_adaptive_cache_degrades(tiny_model, calib
     per_token = Plan.uniform(cfg.num_hidden_layers).bytes_per_token(geo)
     budget = 2.4 * 90 * per_token  # three prompts fit, three complete sequences do not
 
-    static, _, c_static = _engine(tiny_model, ladder, budget=budget, level=0, adaptive=False)
+    static, _, _c_static = _engine(tiny_model, ladder, budget=budget, level=0, adaptive=False)
     r_static = summarize(static.run(reqs))
     adaptive, _, c_adaptive = _engine(tiny_model, ladder, budget=budget)
     r_adaptive = summarize(adaptive.run(reqs))

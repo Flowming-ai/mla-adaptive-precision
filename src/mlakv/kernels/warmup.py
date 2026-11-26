@@ -45,12 +45,13 @@ def warm_kernels(
     t0 = time.perf_counter()
     cfg = _one_layer(config)
     H, dc, dr = cfg.num_attention_heads, cfg.kv_lora_rank, cfg.qk_rope_head_dim
-    tokens = 3 * page_size + 5  # three full pages and a tail
+    tokens = 3 * page_size + 5  # two full pages to demote, one full exact page, and a partial tail
     cache = ArenaCache(
         cfg, capacity_bytes=64 * tokens * (dc + dr) * 2 + (8 << 20), max_slots=20,
-        max_tokens=tokens + page_size, page_size=page_size, split_pages=split_pages,
+        max_tokens=tokens + page_size, page_size=page_size, split_pages=1,
         content_group=content_group,
     )
+    cache._full_bf16_min_splits = 1  # also compile the HAS_TAIL=False bfloat16 variant
     g = torch.Generator(device="cuda").manual_seed(0)
 
     def rnd(*shape):

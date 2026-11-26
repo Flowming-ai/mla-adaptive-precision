@@ -43,7 +43,9 @@ ROOT=${MLAKV_ROOT:-/dpc/kuin0164/fangming/cosc738}
 PIPELINE=${PIPELINE:-$(basename "$0" .sh)}
 PASS=${PASS:-1}
 cd "$ROOT/repo" || exit 1
-export TRITON_CACHE_DIR=$ROOT/cache/triton
+# Use node-local /tmp for the Triton compile cache by default so parallel jobs
+# on a shared Lustre/GPFS filesystem never race on cached .source/.cubin files.
+export TRITON_CACHE_DIR=${TRITON_CACHE_DIR:-/tmp/triton_cache_${SLURM_JOB_ID:-$$}}
 export HF_HOME=$ROOT/cache/hf HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1
 export TOKENIZERS_PARALLELISM=false PYTHONUNBUFFERED=1
 PY=.venv/bin/python

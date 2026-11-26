@@ -180,7 +180,7 @@ def build_configs(
     plans read the sensitivity table (:func:`mlakv.policy.plan.allocation_table`).
     """
     d_c, d_r = geometry.d_c, geometry.d_r
-    kw = dict(geometry=geometry, recent_pages=recent_pages, sink_pages=sink_pages, page_size=page_size)
+    kw = {"geometry": geometry, "recent_pages": recent_pages, "sink_pages": sink_pages, "page_size": page_size}
     configs: dict[str, CacheConfig] = {}
 
     def add(cfg: CacheConfig) -> None:

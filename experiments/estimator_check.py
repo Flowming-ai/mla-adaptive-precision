@@ -40,7 +40,14 @@ from mlakv.calib.sensitivity import plan_loss, reference_losses
 from mlakv.data.text import token_windows, tokenized_articles
 from mlakv.eval.configs import BETWEEN, UNIFORM, ladder_plan_for_budget
 from mlakv.policy.plan import Plan, SensitivityTable, demotion_ladder, uniform_ladder
-from mlakv.utils.run import RESULTS, check_same_basis, geometry_of, load_model, model_tag, write_rows
+from mlakv.utils.run import (
+    RESULTS,
+    check_same_basis,
+    geometry_of,
+    load_model,
+    model_tag,
+    write_rows,
+)
 
 
 def main() -> None:
@@ -69,8 +76,8 @@ def main() -> None:
     docs = tokenized_articles(tokenizer, "train", max_articles=args.articles)
     windows = token_windows(docs, meta["length"], 2 * used, cfg.bos_token_id, meta["seed"], shuffle=True)
     held_out = [w.unsqueeze(0) for w in windows[used:][: args.windows or used]]
-    kw = dict(recent_pages=meta["recent_pages"], sink_pages=meta["sink_pages"],
-              page_size=meta["page_size"], skip_first=meta["skip_first"])
+    kw = {"recent_pages": meta["recent_pages"], "sink_pages": meta["sink_pages"],
+          "page_size": meta["page_size"], "skip_first": meta["skip_first"]}
 
     estimates = {
         "profile": table.pooled(args.significance, share_profile=True),

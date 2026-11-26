@@ -90,7 +90,9 @@ class _Slot:
     length: int = 0  # cached tokens (before the step in progress)
     num_pages: int = 0  # allocated pages
     layout_version: int = 0  # bumped whenever pages are added or change precision
-    runs: dict[int, tuple[int, list[tuple[int, int, int, int]]]] = field(default_factory=dict)
+    runs: dict[int, tuple[int, int, list[tuple[int, int, int, int, int]]]] = field(
+        default_factory=dict
+    )
 
 
 class ArenaCache:
@@ -177,10 +179,18 @@ class ArenaCache:
 
         self._slots: dict[int, _Slot] = {}  # slot index -> state
         self._slot_of: dict[int, int] = {}  # seq_id -> slot index
+        self._slot_num_pages = np.zeros(self.S, dtype=np.int64)
         self._free_slots = list(range(self.S - 1, -1, -1))
         self._active: list[int] = []  # slot indices in batch order
         self._active_version = 0
         self._active_slots_gpu: torch.Tensor | None = None
+        self._active_slots_long: torch.Tensor | None = None
+        self._sm_count = (
+            torch.cuda.get_device_properties(self.device).multi_processor_count
+            if self.device.type == "cuda"
+            else 1
+        )
+        self._full_bf16_min_splits = 2 * self._sm_count
         self._worklists: dict[int, tuple] = {}  # layer -> cached work list
         self._partials: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         self.stats = ConversionStats()
@@ -234,12 +244,14 @@ class ArenaCache:
         index = self._free_slots.pop()
         self._slots[index] = _Slot(seq_id=seq_id, capacity_pages=pages)
         self._slot_of[seq_id] = index
+        self._slot_num_pages[index] = 0
         self.ntok[index] = 0
 
     def free_sequence(self, seq_id: int) -> None:
         """Release every page of a sequence (it finished or was pre-empted)."""
         index = self._slot_of.pop(seq_id)
         slot = self._slots.pop(index)
+        self._slot_num_pages[index] = 0
         n = slot.num_pages
         for arr in (self.off[:, :, index, :n], self.soff[:, :, index, :n]):
             for offset in arr.reshape(-1).tolist():
@@ -259,6 +271,7 @@ class ArenaCache:
             self._active = slots
             self._active_version += 1
             self._active_slots_gpu = torch.tensor(slots, dtype=torch.int32, device=self.device)
+            self._active_slots_long = self._active_slots_gpu.long()
 
     def sequences(self) -> list[int]:
         return list(self._slot_of)
@@ -330,6 +343,7 @@ class ArenaCache:
                 self.bits[:, :, index, page] = 16
             slot = self._slots[index]
             slot.num_pages = target
+            self._slot_num_pages[index] = target
             slot.layout_version += 1
 
     def _ensure_blocks(self, requests: Sequence[tuple[int, int]]) -> None:
@@ -411,7 +425,7 @@ class ArenaCache:
             # memory it needs or fails before any state was changed.
             self._grow(self._active, n)
             self._flush_tables()
-            self.ntok[self._active_slots_gpu.long()] += n  # kernels see the new tokens
+            self.ntok[self._active_slots_long] += n  # kernels see the new tokens
         if n == 1:
             out = self._decode(layer, q_c[:, 0], q_r[:, 0], c_new[:, 0], k_r_new[:, 0]).unsqueeze(1)
         else:
@@ -450,16 +464,15 @@ class ArenaCache:
         c_off, c_soff = self.tab[layer, CONTENT, 0], self.tab[layer, CONTENT, 1]
         r_off, r_soff = self.tab[layer, ROPE, 0], self.tab[layer, ROPE, 1]
         worklist, combos, spans, total = self._worklist(layer)
-        q_bf16 = torch.cat([q_c, q_r], dim=-1).contiguous()  # [B, H, d_c + d_r]
-        needs_f16 = any(cb != 16 or rb != 16 for cb, rb, _, _ in combos)
-        q_f16 = q_bf16.to(torch.float16) if needs_f16 else q_bf16
+        qc_contig = q_c.contiguous()
+        qr_contig = q_r.contiguous()
         part, m, l = self._partial_buffers(total)
         if self.profile:
             torch.cuda.synchronize()
             t0 = time.perf_counter()
-        for c_bits, r_bits, start, count in combos:
+        for c_bits, r_bits, has_tail, start, count in combos:
             kd.decode_partial(
-                q_bf16=q_bf16, q_f16=q_f16,
+                q_c=qc_contig, q_r=qr_contig,
                 arena=self.arena, arena_bf16=self.arena_bf16, arena_f16=self.arena_f16,
                 c_off=c_off, c_soff=c_soff, r_off=r_off, r_soff=r_soff,
                 ntok=self.ntok, worklist=worklist[start:], count=count,
@@ -468,6 +481,7 @@ class ArenaCache:
                 gc=self.groups[0], gr=self.groups[1],
                 c_bits=c_bits, r_bits=r_bits, page=self.page, unit=self.unit,
                 block=self.block, num_warps=self.num_warps, tread=self.tread,
+                has_tail=has_tail,
             )
         out = torch.empty(len(self._active), self.H, self.dims[0], dtype=torch.float32, device=self.device)
         kd.merge_partials(part, m, l, spans, out)
@@ -534,19 +548,44 @@ class ArenaCache:
     ) -> None:
         """Store tokens ``start .. start + n - 1`` of one slot as bfloat16."""
         n = c_new.shape[0]
-        t = torch.arange(start, start + n, device=self.device)
-        page, inside = t // self.page, t % self.page
-        for path, values in ((CONTENT, c_new), (ROPE, k_r_new)):
-            d = self.dims[path]
-            off = self.tab[layer, path, 0, index, page].long()  # [n] page offsets in units
-            base = off * (self.unit // 2) + inside * d  # element index into arena_bf16
-            idx = base.unsqueeze(1) + torch.arange(d, device=self.device)
-            self.arena_bf16[idx] = values
+        # Bound temporary int64 index memory when loading long sequences (e.g. 32K+ tokens).
+        chunk = 2048
+        for s0 in range(0, n, chunk):
+            s1 = min(s0 + chunk, n)
+            t = torch.arange(start + s0, start + s1, device=self.device)
+            page, inside = t // self.page, t % self.page
+            for path, values in ((CONTENT, c_new[s0:s1]), (ROPE, k_r_new[s0:s1])):
+                d = self.dims[path]
+                off = self.tab[layer, path, 0, index, page].long()  # page offsets in units
+                base = off * (self.unit // 2) + inside * d  # element index into arena_bf16
+                idx = base.unsqueeze(1) + torch.arange(d, device=self.device)
+                self.arena_bf16[idx] = values
 
     # ------------------------------------------------------------------
     # Work lists
     # ------------------------------------------------------------------
-    def _runs(self, layer: int, index: int) -> list[tuple[int, int, int, int, int]]:
+    def _effective_split_pages(self) -> int:
+        """Pages per split: explicit ``split_pages``, or SM-aware auto-selection when 0.
+
+        Auto-selection chooses the largest power-of-two split size (up to 16
+        pages) that keeps the grid around 1--2 full SM waves: small batches use
+        smaller splits to saturate all SMs, while large batches use larger
+        splits to shrink partial-output traffic and the sequential merge loop.
+        """
+        if self.split_pages > 0:
+            return self.split_pages
+        per_seq = [max(0, self._slots[i].num_pages - 1) for i in self._active]
+        total_pages = sum(per_seq)
+        max_pages = max(per_seq, default=0)
+        sm = max(1, self._sm_count)
+        sp = 1
+        while sp < 16 and (
+            total_pages >= sm * sp * 2 or (max_pages > 32 * sp and total_pages >= sm * sp)
+        ):
+            sp *= 2
+        return sp
+
+    def _runs(self, layer: int, index: int, split_pages: int) -> list[tuple[int, int, int, int, int]]:
         """Splits ``(c_bits, r_bits, first_page, full_pages, tail)`` of one sequence in one layer.
 
         The last allocated page is the *tail page*: it may be partly filled, so
@@ -556,8 +595,8 @@ class ArenaCache:
         """
         slot = self._slots[index]
         cached = slot.runs.get(layer)
-        if cached is not None and cached[0] == slot.layout_version:
-            return cached[1]
+        if cached is not None and cached[0] == slot.layout_version and cached[1] == split_pages:
+            return cached[2]
         n = slot.num_pages
         body = n - 1  # pages before the tail page
         cb = self.bits[layer, CONTENT, index, :n].astype(np.int32)
@@ -569,19 +608,20 @@ class ArenaCache:
             starts = np.concatenate(([0], edges)).tolist()
             stops = np.concatenate((edges, [body])).tolist()
             for a, z in zip(starts, stops):
-                for p0 in range(a, z, self.split_pages):
-                    runs.append((int(cb[a]), int(rb[a]), p0, min(self.split_pages, z - p0), 0))
+                for p0 in range(a, z, split_pages):
+                    runs.append((int(cb[a]), int(rb[a]), p0, min(split_pages, z - p0), 0))
         last = runs[-1] if runs else None
         if last is not None and last[0] == 16 and last[1] == 16 and last[2] + last[3] == body:
             runs[-1] = (16, 16, last[2], last[3], 1)  # tail rides on the preceding exact split
         else:
             runs.append((16, 16, body, 0, 1))  # tail on its own
-        slot.runs[layer] = (slot.layout_version, runs)
+        slot.runs[layer] = (slot.layout_version, split_pages, runs)
         return runs
 
     def _worklist(self, layer: int):
         """Device work list of ``layer`` for the active batch (cached)."""
-        key = (self._active_version, tuple(self._slots[i].layout_version for i in self._active))
+        eff_split = self._effective_split_pages()
+        key = (self._active_version, eff_split, tuple(self._slots[i].layout_version for i in self._active))
         cached = self._worklists.get(layer)
         if cached is not None and cached[0] == key:
             return cached[1:]
@@ -589,16 +629,32 @@ class ArenaCache:
         spans = []
         out_index = 0
         for row, index in enumerate(self._active):
-            runs = self._runs(layer, index)
+            runs = self._runs(layer, index, eff_split)
             spans.append((out_index, len(runs)))
             for c_bits, r_bits, p0, npg, tail in runs:
                 by_combo[(c_bits, r_bits)].append([index, row, p0, npg, out_index, tail, 0, 0])
                 out_index += 1
         entries: list[list[int]] = []
-        combos = []
+        combos: list[tuple[int, int, bool, int, int]] = []
         for (c_bits, r_bits), rows in sorted(by_combo.items(), reverse=True):
-            combos.append((c_bits, r_bits, len(entries), len(rows)))
-            entries.extend(rows)
+            if c_bits == 16 and r_bits == 16:
+                full_rows = [r for r in rows if r[5] == 0]
+                tail_rows = [r for r in rows if r[5] != 0]
+                # Specialise full-page bfloat16 splits with HAS_TAIL=False when
+                # enough splits exist to amortise a separate launch (at least
+                # two SM waves): removes the masked tail loop and eliminates
+                # register spilling.
+                if len(full_rows) >= self._full_bf16_min_splits and tail_rows:
+                    combos.append((16, 16, False, len(entries), len(full_rows)))
+                    entries.extend(full_rows)
+                    combos.append((16, 16, True, len(entries), len(tail_rows)))
+                    entries.extend(tail_rows)
+                else:
+                    combos.append((16, 16, bool(tail_rows), len(entries), len(rows)))
+                    entries.extend(rows)
+            else:
+                combos.append((c_bits, r_bits, False, len(entries), len(rows)))
+                entries.extend(rows)
         worklist = torch.tensor(entries, dtype=torch.int32, device=self.device)
         spans_gpu = torch.tensor(spans, dtype=torch.int32, device=self.device)
         self._worklists[layer] = (key, worklist, combos, spans_gpu, out_index)
@@ -653,12 +709,20 @@ class ArenaCache:
             return 0
         pairs = np.asarray(pages, dtype=np.int64).reshape(-1, 2)
         slot_of = self._slot_of
-        index = np.fromiter((slot_of[s] for s in pairs[:, 0].tolist()), dtype=np.int64, count=len(pairs))
+        seq_col = pairs[:, 0]
+        if len(slot_of) == 1:
+            only_seq, only_slot = next(iter(slot_of.items()))
+            if (seq_col == only_seq).all():
+                index = np.full(len(pairs), only_slot, dtype=np.int64)
+            else:
+                index = np.fromiter((slot_of[s] for s in seq_col.tolist()), dtype=np.int64, count=len(pairs))
+        else:
+            index = np.fromiter((slot_of[s] for s in seq_col.tolist()), dtype=np.int64, count=len(pairs))
         page = pairs[:, 1]
         # The last allocated page is the tail page: it receives the next tokens
         # and the kernels read it as bfloat16, so it stays exact even at the
         # moment it happens to be full.
-        last = np.fromiter((self._slots[i].num_pages - 1 for i in index.tolist()), dtype=np.int64, count=len(pairs))
+        last = self._slot_num_pages[index] - 1
         if (page >= last).any():
             bad = int(np.flatnonzero(page >= last)[0])
             raise ValueError(f"page {int(page[bad])} of sequence {int(pairs[bad, 0])} is the tail page")
@@ -678,14 +742,11 @@ class ArenaCache:
         before = self.alloc.used_bytes
         dst_bytes = self.page_bytes(p, to_bits)
 
-        def dev(a: np.ndarray) -> torch.Tensor:
-            return torch.from_numpy(np.ascontiguousarray(a)).to(self.device)
-
         for from_bits in np.unique(current[todo]).tolist():
             sel = todo & (current == from_bits)
             la, idx, pg = lay[sel], index[sel], page[sel]
             n = int(sel.sum())
-            rows = np.zeros((n, 2), dtype=np.int32)
+            rows = np.empty((n, 2), dtype=np.int32)
             if from_bits == 16:
                 # First quantisation: the page gets its scale page.  This small
                 # allocation is the only memory a demotion ever asks for; it is
@@ -698,10 +759,16 @@ class ArenaCache:
                 )
                 rows[:, 1] = scale_blocks
                 self.soff[la, p, idx, pg] = scale_blocks
-                self.tab[dev(la), p, 1, dev(idx), dev(pg)] = dev(scale_blocks)
+            else:
+                rows[:, 1] = 0
             blocks = self.off[la, p, idx, pg]
             rows[:, 0] = blocks
             worklist = torch.from_numpy(rows).to(self.device)
+            if from_bits == 16:
+                # Single combined H2D upload for (layer, slot, page) indices;
+                # scale offsets are already on the GPU in worklist[:, 1].
+                coords = torch.from_numpy(np.vstack((la, idx, pg))).to(self.device)
+                self.tab[coords[0], p, 1, coords[1], coords[2]] = worklist[:, 1]
             if self.profile:
                 torch.cuda.synchronize()
                 k0 = time.perf_counter()
@@ -720,9 +787,7 @@ class ArenaCache:
             if self.profile:
                 torch.cuda.synchronize()
                 self.stats.kernel_seconds += time.perf_counter() - k0
-            shrink = self.alloc.shrink
-            for block in blocks.tolist():  # return the tail of every block
-                shrink(block, dst_bytes)
+            self.alloc.shrink_many(blocks.tolist(), dst_bytes)
             self.bits[la, p, idx, pg] = to_bits
             self.stats.pages += n
             self.stats.bytes_read += n * self.page_bytes(p, from_bits)

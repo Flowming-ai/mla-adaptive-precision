@@ -136,7 +136,7 @@ def measure_read(
     **build_kwargs,
 ) -> LatencyResult:
     """Median latency of one cache read (see the module docstring)."""
-    from mlakv.kernels.decode import pick_block
+    from mlakv.kernels.decode import pick_launch
 
     cache = build_cache(config, batch, context, c_bits, r_bits, **build_kwargs)
     H, dc, dr = config.num_attention_heads, config.kv_lora_rank, config.qk_rope_head_dim
@@ -145,11 +145,13 @@ def measure_read(
     q_r = (torch.randn(batch, H, dr, generator=g, device="cuda") * 0.05).to(torch.bfloat16)
     times = sorted(_time_ms(lambda: cache.read(0, q_c, q_r), reps, warmup))
     median = statistics.median(times)
-    block = cache.block or pick_block(cache.page, dc)
+    block, warps, _ = pick_launch(
+        cache.page, dc, cache.groups[0], c_bits, cache.block, cache.num_warps
+    )
     result = LatencyResult(
         batch=batch, context=context, c_bits=c_bits, r_bits=r_bits,
         recent_pages=build_kwargs.get("recent_pages", 2), split_pages=cache.split_pages,
-        block=block, num_warps=cache.num_warps or 4, content_group=cache.groups[0],
+        block=block, num_warps=warps, content_group=cache.groups[0],
         reps=reps, median_ms=median,
         p05_ms=times[int(0.05 * (reps - 1))], p95_ms=times[int(0.95 * (reps - 1))],
         min_ms=times[0], cache_bytes=cache.bytes_used(),

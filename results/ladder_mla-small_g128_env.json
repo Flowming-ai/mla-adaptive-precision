@@ -6,7 +6,7 @@
   "cuda_runtime": "12.8",
   "triton": "3.6.0",
   "git_commit": "fd2e88f4d4672dc0a127a33ddb2291e5ab3d66d9",
-  "git_dirty": false,
+  "git_dirty": true,
   "gpu": "NVIDIA H200",
   "gpu_memory_gib": 139.8,
   "gpu_compute_capability": "9.0",

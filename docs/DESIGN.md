@@ -320,20 +320,36 @@ Codes are loaded as bytes and never written back de-quantised.
   the `[H, tokens]` score tile and the softmax weights by the scale instead of
   the `[tokens, d]` code tile: one multiply per cached number is saved.
 
-### 5.3 Kernel tuning (measured on an RTX 5060 Ti, sm_120)
+### 5.3 Kernel tuning and Roofline analysis (RTX 5060 Ti `sm_120` and H200 `sm_90`)
 
-These observations fixed the defaults; the raw numbers are in
-`results/kernel_latency_rtx5060ti_*.csv`. The exploration was done with Triton
-3.9; the final kernels were validated again and re-measured with the pinned
-Triton 3.6 (same conclusions, latencies within 4 %).
+The raw numbers are in `results/kernel_latency_{rtx5060ti,h200}_*.csv` and
+`results/traces/`. Profiling the first implementation on both GPUs revealed
+three microarchitectural bottlenecks that drove the final design:
 
-| Observation | Consequence |
-|---|---|
-| The element-wise scale multiply was the dominant cost of the integer path (8-bit content, 262k tokens: 0.75 ms with, 0.43 ms without; bfloat16: 0.68 ms). | Scale folding; `content_group = d_c` as the fast configuration. |
-| Re-ordering sub-byte fields with `tl.interleave` made 4-bit and 2-bit reads slower than 8-bit reads, and under Triton 3.6 it returned wrong values for narrow latents. | Streams; no kernel uses `tl.interleave`. A stream narrower than 16 coordinates (only in the miniature test models) is multiplied by a broadcast product, since `tl.dot` needs an inner dimension of at least 16. |
-| Tiles of 64 tokens exceed the shared memory Triton needs; 32 tokens with 4 warps was fastest for every precision. | `BLOCK = 32`, `num_warps = 4`. |
-| The 1-D load of the per-token scale is about 25 % faster in its masked form than unmasked or as a 2-D load (identical values). | The (always true) mask is kept on that load, with a comment. |
-| `x / s` compiles to a fast division that is not correctly rounded; codes differed from the host codec in 3 of 6,400 elements. | `tl.div_rn` in the encode kernel; codes are bit-identical since. |
+| Bottleneck observed (baseline) | Fix implemented | Measured effect |
+|---|---|---|
+| Element-wise per-group scale multiply dominated integer reads (`g = 64`). | Scale folding (`content_group = d_c`, one scale per token). | Cuts latency ~2x vs `g = 64`; removes 1 multiply per cached number. |
+| `tl.interleave` was slower than strided streams and broke narrow latents in Triton 3.6. | Strided streams (`f, f + NS, ...`) matched against strided query slices. | Portable, exact across all widths. |
+| Fusing the masked tail-page loop into the exact bfloat16 kernel caused `255 regs` and **`118` register spills** (`1.99 TB/s`, 41% HBM3e peak on H200). | Specialise full-page bfloat16 splits with `HAS_TAIL=False` (when `>= 2 * SM` full splits), process a full 64-token page per tile (`BLOCK = 64, num_warps = 4, num_stages = 2`), pass `q_c`/`q_r` directly without host `cat`/cast. | Cuts Hopper exact kernel to `183 regs / 0 spills` (`136 regs / 0 spills` on `sm_120`), fitting 2 CTAs/SM on H200 (228 KiB SMEM): H200 exact jumps **1.99 → 3.67 TB/s** end-to-end (**4.11 TB/s** kernel-only = 86% peak); RTX 5060 Ti hits **398 GB/s** (89% peak). |
+| Promoting `uint8` codes to `int32` + `cvt.rn.f16.s32` emitted **1,260 `cvt`** instructions per 136 MMAs; RoPE stayed live across content tiles. | IEEE-754 binary16 magic-bias bitcast (`0x6401 \| (u << 1)` minus bias for mid-rise, `0x6400 \| u` for mid-tread), evaluate RoPE before unpacking content, `BLOCK = 64`. | Cuts PTX `cvt` **4–6x** (`1,260 → 244–415`), `0–2` spills; speeds up low-bit reads **1.5–1.6x** on RTX 5060 Ti (now **2.45–2.63x faster than exact** at 1M tokens) and **1.44–1.99x** on H200. |
+| `_merge_kernel` used `grid = (B,)` (leaving 94% of H200 SMs idle at `B = 8`) with 64 FP32 divisions; fixed `split_pages = 8` starved SMs at small shapes and bloated merge traffic at large shapes. | 2-D merge grid `(B, d_c / 64)` with single reciprocal `1 / total` and `count == 1` fast path; SM-aware `split_pages = 0`. | Cuts small-batch latency up to **1.4–1.6x** and large-batch partial traffic by 2x. |
+| In-place conversion was 76–95% host-bound (Python `shrink` loop + 5 H2D transfers) and used a 1-warp strided 2-pass encode kernel. | `BuddyAllocator.shrink_many`, merged H2D transfers, single-pass coalesced `T_BLK` loads with register `tl.split` + `tl.debug_barrier()` and `tl.div_rn` (bit-identical to host codec). | Cuts total conversion cost **1.4–2.6x** on both GPUs (RoPE kernels **1.5–2.4x** faster). |
+| Unfused `RMSNorm` (~656 launches/step) and `apply_rope` (~432 launches/step) caused 2,347 launches/step on H200. | Fused Triton `fused_rms_norm` (preserving cast-before-gain) and `fused_apply_rope` (`mlakv/kernels/ops.py`), pre-transposed basis matrices with direct `bmm`. | Cuts H200 launches **2,347 → 1,529/step** (-35%), lowering DeepSeek-V2-Lite step time from 26–28 ms to 23–25 ms. |
+
+**Why low-bit reads win 2.6x on RTX 5060 Ti yet stay slower than exact on H200.**
+MLA decode (`H = 16, d_c = 512, d_r = 64`) performs ~34.8K FLOPs per token, so its
+arithmetic intensity is 30.2 FLOPs/byte (BF16), 60.0 (8/8) and 107.5 (4/8) —
+all strictly below the H200 Tensor Core ridge point of 206 FLOPs/byte
+(989 TFLOP/s / 4.8 TB/s). Exact BF16 is indeed HBM-bound and reaches 77–86% of
+H200 HBM3e bandwidth once spills are removed. However, integer pages must unpack
+every element through the CUDA-core (SIMT) pipeline before Tensor Core `mma`.
+H200 delivers 10.7x the memory bandwidth of RTX 5060 Ti (4.8 vs 0.448 TB/s) but
+only ~2.8x the SIMT ALU rate (~67 vs ~24 TFLOP/s FP32) — a **3.8x lower
+SIMT-to-bandwidth ratio** (14.0 vs 53.6 OPs/byte). On H200, reducing traffic
+3.5x from 8/8 (`1.94 ms`) to 2/4 (`1.72 ms`) at 4M tokens lowers latency by
+only 11%, proving that in-register Triton unpacking saturates the SIMT issue
+ceiling before HBM3e; on RTX 5060 Ti, ample SIMT headroom turns the same byte
+reduction into a 2.6x wall-clock speedup.
 
 ## 6. Deciding the precision (`mlakv/calib`, `mlakv/policy`)
 
@@ -422,14 +438,14 @@ The additive model "loss of a plan = sum of its items" is checked on mixed
 plans and on held-out windows (`check_additivity`), with the sum of the
 estimates and, for comparison, the sum of the raw entries. For
 DeepSeek-V2-Lite and the ten plans the allocators chose at compression ratios
-from 1.3 to 7.0, the estimates miss the loss measured on held-out windows by
-0.0002 nats on average and by 0.0009 at most (the sum of the raw entries by
-0.0004 and 0.0008, with a negative prediction for two plans). At the end of the
-ladder, with both paths at 2 bits in all layers, the loss is 0.136 where the
-estimates add up to 0.111 and the raw entries to 0.083: there the two paths
-interact, and the additive model is too optimistic. For 24 random plans, in
-which a quarter of the layers store 2-bit RoPE keys, the estimates predict a
-fifth too much (median measured / predicted 0.81: they are fixed to the level,
+from 1.3 to 7.0, the `profile` estimates miss the loss measured on held-out
+windows by 0.0003 nats on average and by 0.0005 at most (the sum of the raw
+entries by 0.0004 and 0.0008, with a negative prediction for two plans). At the
+end of the ladder, with both paths at 2 bits in all layers, the loss is 0.138
+where the estimates add up to 0.111 and the raw entries to 0.083: there the two
+paths interact, and the additive model is too optimistic. For 24 random plans,
+in which a quarter of the layers store 2-bit RoPE keys, the estimates predict a
+fifth too much (median measured / predicted 0.80: they are fixed to the level,
 i.e. to all layers at once), the raw sums an eighth too little (1.14).
 
 How the table is read was decided on the same held-out windows, not on the

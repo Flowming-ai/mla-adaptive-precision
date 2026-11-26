@@ -395,3 +395,63 @@ def test_compaction_at_random_moments_never_changes_the_cache():
         _close(out_a, out_r, TOL_BF16)
     assert pair.arena.stats.compactions > 0
 
+
+def test_adaptive_split_pages_and_full_bf16_split_path():
+    """Adaptive split_pages=0 and HAS_TAIL=False full-page bfloat16 splits match reference."""
+    cfg = _config(dc=512, dr=64, layers=1)
+    arena = ArenaCache(cfg, 1 << 26, max_slots=2, max_tokens=2048, page_size=64,
+                       split_pages=0, content_group=512)
+    arena._full_bf16_min_splits = 4  # deterministic across GPU SM counts
+    ref = ReferenceCache(cfg, page_size=64, device="cuda", dtype=torch.bfloat16)
+    g = torch.Generator(device="cuda").manual_seed(9)
+    for cache in (arena, ref):
+        cache.add_sequence(0, 2048)
+        cache.set_active([0])
+
+    def rnd(*shape, s=1.0):
+        return (torch.randn(*shape, generator=g, device="cuda") * s).to(torch.bfloat16)
+
+    def both(n):
+        q_c, q_r, c, r = rnd(1, n, 16, 512, s=0.1), rnd(1, n, 16, 64, s=0.1), rnd(1, n, 512), rnd(1, n, 64, s=8)
+        return arena.attend_and_append(0, q_c, q_r, c, r), ref.attend_and_append(0, q_c, q_r, c, r)
+
+    # 12 full pages + partial tail -> >= 8 full splits under auto split_pages, hitting HAS_TAIL=False.
+    both(64 * 12 + 7)
+    a, b = both(1)
+    _close(a, b, TOL_BF16)
+    _, combos, _, _ = arena._worklist(0)
+    assert any(cb == 16 and rb == 16 and not ht for cb, rb, ht, _, _ in combos)
+    assert any(cb == 16 and rb == 16 and ht for cb, rb, ht, _, _ in combos)
+
+
+def test_fused_rmsnorm_and_rope_match_pytorch():
+    """Fused Triton RMSNorm and apply_rope match PyTorch reference numerics on CUDA."""
+    from mlakv.kernels.ops import fused_apply_rope, fused_rms_norm
+    from mlakv.model.rope import _rotate_half
+
+    g = torch.Generator(device="cuda").manual_seed(4)
+    for dim in (128, 512, 2048):
+        x = torch.randn(8, 1, dim, generator=g, device="cuda", dtype=torch.bfloat16)
+        w = torch.randn(dim, generator=g, device="cuda", dtype=torch.bfloat16)
+        eps = 1e-6
+        work = x.float()
+        ref = w * (work * torch.rsqrt(work.pow(2).mean(-1, keepdim=True) + eps)).to(x.dtype)
+        got = fused_rms_norm(x, w, eps)
+        assert (got.float() - ref.float()).abs().max().item() <= 1e-2
+
+    for d_r in (16, 32, 64):
+        xq = torch.randn(8, 1, 16, d_r, generator=g, device="cuda", dtype=torch.bfloat16)
+        cos = torch.randn(8, 1, 1, d_r, generator=g, device="cuda", dtype=torch.bfloat16)
+        sin = torch.randn(8, 1, 1, d_r, generator=g, device="cuda", dtype=torch.bfloat16)
+        x_deint = xq.reshape(8, 1, 16, d_r // 2, 2).transpose(-1, -2).reshape(8, 1, 16, d_r)
+        ref_q = x_deint * cos + _rotate_half(x_deint) * sin
+        got_q = fused_apply_rope(xq, cos, sin)
+        assert torch.allclose(got_q.float(), ref_q.float(), rtol=2e-2, atol=1e-2)
+
+        xk = torch.randn(8, 1, d_r, generator=g, device="cuda", dtype=torch.bfloat16)
+        cos_k, sin_k = cos.squeeze(-2), sin.squeeze(-2)
+        xk_deint = xk.reshape(8, 1, d_r // 2, 2).transpose(-1, -2).reshape(8, 1, d_r)
+        ref_k = xk_deint * cos_k + _rotate_half(xk_deint) * sin_k
+        got_k = fused_apply_rope(xk, cos_k, sin_k)
+        assert torch.allclose(got_k.float(), ref_k.float(), rtol=2e-2, atol=1e-2)
+

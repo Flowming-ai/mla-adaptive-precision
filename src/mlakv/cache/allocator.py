@@ -41,6 +41,8 @@ signal the precision controller reacts to.
 
 from __future__ import annotations
 
+import itertools
+
 
 class OutOfBudget(RuntimeError):
     """Raised when an allocation would exceed the current byte budget."""
@@ -199,6 +201,43 @@ class BuddyAllocator:
         self.used_bytes -= freed
         return freed
 
+    def shrink_many(self, offsets: list[int], nbytes: int) -> int:
+        """Bulk version of :meth:`shrink` for many blocks shrunk to the same ``nbytes``."""
+        if not offsets:
+            return 0
+        new = self.order_for(nbytes)
+        order_of = self._order_of
+        free = self._free
+        unit = self.unit
+        new_size = unit << new
+        first_old = order_of[offsets[0]]
+        if new > first_old:
+            raise ValueError("a block cannot grow in place")
+        # Fast path: in ArenaCache.demote_layers every block in one from_bits
+        # batch starts at the exact same order.
+        if all(order_of[o] == first_old for o in offsets):
+            if first_old == new:
+                return 0
+            for k in range(first_old - 1, new - 1, -1):
+                bit = 1 << k
+                free[k].update(o + bit for o in offsets)
+            for o in offsets:
+                order_of[o] = new
+            freed = len(offsets) * ((unit << first_old) - new_size)
+            self.used_bytes -= freed
+            return freed
+        freed = 0
+        for offset in offsets:
+            old = order_of[offset]
+            if new > old:
+                raise ValueError("a block cannot grow in place")
+            for k in range(old - 1, new - 1, -1):
+                free[k].add(offset + (1 << k))
+            order_of[offset] = new
+            freed += (unit << old) - new_size
+        self.used_bytes -= freed
+        return freed
+
     def block_bytes(self, offset: int) -> int:
         """Size in bytes of the live block at ``offset``."""
         return self.unit << self._order_of[offset]
@@ -308,7 +347,7 @@ class BuddyAllocator:
                 assert offset % (1 << order) == 0
                 spans.append((offset, offset + (1 << order)))
         spans.sort()
-        for (a0, a1), (b0, _) in zip(spans, spans[1:]):
+        for (a0, a1), (b0, _) in itertools.pairwise(spans):
             assert a1 <= b0, "overlapping blocks"
         covered = sum(b - a for a, b in spans)
         assert covered == self.num_units, "arena not fully covered"
